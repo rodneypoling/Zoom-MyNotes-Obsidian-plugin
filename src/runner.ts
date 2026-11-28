@@ -133,7 +133,8 @@ function baseChildEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function buildEnv(
+/** Exported for tests (tests/env.test.mjs). */
+export function buildEnv(
   settings: ZoomSyncSettings,
   vaultPath: string,
   extra?: NodeJS.ProcessEnv
@@ -148,8 +149,9 @@ function buildEnv(
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
     PYTHONUNBUFFERED: "1",
   };
-  // Only set channel when non-empty so Python can apply its own defaults.
-  if (channel) env.ZOOM_BROWSER_CHANNEL = channel;
+  // A user-supplied ZOOM_BROWSER_CHANNEL (forwarded above) wins; otherwise use the
+  // platform default. Only set when non-empty so Python can apply its own defaults.
+  if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
 
   // Keep Playwright browser binaries under the backend root (portable).
   // Do NOT override HOME on macOS/Linux — Chromium/Chrome need a normal home

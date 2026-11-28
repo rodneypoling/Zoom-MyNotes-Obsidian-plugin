@@ -3139,7 +3139,7 @@ function buildEnv(settings, vaultPath, extra) {
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
     PYTHONUNBUFFERED: "1"
   };
-  if (channel) env.ZOOM_BROWSER_CHANNEL = channel;
+  if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
   if (root) {
     env.PLAYWRIGHT_BROWSERS_PATH = path3.join(root, ".playwright");
     if (hostPlatform() === "win32") {
