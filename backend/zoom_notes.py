@@ -13,6 +13,7 @@ Selectors are centralized and role/text based where possible.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from playwright.sync_api import (
 )
 
 import config
+
+_log = logging.getLogger("zoom_sync")
 
 # --- Tunable selectors ----------------------------------------------------
 SELECTORS = {
@@ -72,6 +75,26 @@ SELECTORS = {
         '[role="tab"]:has-text("Transcript")',
         'button:has-text("Transcript")',
         'text=Transcript',
+    ],
+    # The notes list's "load more" control (often an arrow/chevron button at the
+    # bottom of the list). Text/aria candidates first; a geometric fallback in
+    # click_load_more() handles icon-only buttons with no label.
+    "load_more": [
+        'button:has-text("Load more")',
+        'button:has-text("Show more")',
+        'button:has-text("View more")',
+        'button:has-text("More notes")',
+        '[role="button"]:has-text("Load more")',
+        '[role="button"]:has-text("Show more")',
+        'button[aria-label*="load more" i]',
+        'button[aria-label*="show more" i]',
+        'button[aria-label*="view more" i]',
+        'button[aria-label*="more notes" i]',
+        'button[aria-label*="next page" i]',
+        '[data-testid*="load-more" i]',
+        '[data-testid*="loadmore" i]',
+        '[class*="load-more" i]',
+        '[class*="loadMore" i]',
     ],
     "opened_title": [
         '[data-testid="note-title"]',
@@ -334,15 +357,135 @@ def scroll_notes_list(page: Page) -> bool:
         return False
 
 
+# Marks the geometric load-more candidate so Playwright can click it by locator.
+_LOAD_MORE_MARK = "data-zoomsync-loadmore"
+
+_FIND_LOAD_MORE_JS = r"""
+(args) => {
+  const [itemSels, mark] = args;
+  document.querySelectorAll('[' + mark + ']').forEach(e => e.removeAttribute(mark));
+  let rows = [];
+  for (const sel of itemSels) {
+    rows = Array.from(document.querySelectorAll(sel)).filter(r => {
+      const b = r.getBoundingClientRect();
+      return b.width > 0 && b.height > 0;
+    });
+    if (rows.length) break;
+  }
+  if (!rows.length) return null;
+  const last = rows[rows.length - 1];
+  const lb = last.getBoundingClientRect();
+  // Walk up to a container that is wider than a row but still list-like.
+  let scope = last.parentElement;
+  for (let i = 0; i < 4 && scope && scope.parentElement; i++) scope = scope.parentElement;
+  const clickables = Array.from(
+    (scope || document).querySelectorAll('button, [role="button"], a, [tabindex="0"]')
+  );
+  const deny = /(more options|page options|options|menu|import|new|create|sort|filter|search|share|close)/i;
+  let best = null, bestDist = Infinity;
+  for (const el of clickables) {
+    if (rows.some(r => r.contains(el))) continue;
+    const b = el.getBoundingClientRect();
+    if (b.width === 0 || b.height === 0) continue;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim();
+    if (label.length > 40) continue;
+    if (deny.test(label) && !/more|load|next|older/i.test(label.replace(/more options/ig, ''))) continue;
+    // Must sit at/below the last row and overlap the list horizontally.
+    if (b.top < lb.bottom - 4) continue;
+    if (b.right < lb.left || b.left > lb.right) continue;
+    const dist = b.top - lb.bottom;
+    if (dist > 240) continue;
+    if (dist < bestDist) { best = el; bestDist = dist; }
+  }
+  if (!best) return null;
+  best.setAttribute(mark, '1');
+  return {
+    tag: best.tagName.toLowerCase(),
+    aria: (best.getAttribute('aria-label') || '').slice(0, 60),
+    text: (best.innerText || '').trim().slice(0, 30),
+    cls: (best.className && best.className.baseVal === undefined ? String(best.className) : '').slice(0, 80),
+    dist: Math.round(bestDist),
+  };
+}
+"""
+
+_load_more_logged = False
+
+
+def click_load_more(page: Page) -> bool:
+    """Click the notes list's load-more control if one is visible. True if clicked."""
+    global _load_more_logged
+    candidates = list(SELECTORS["load_more"])
+    if config.LOAD_MORE_SELECTOR:
+        candidates.insert(0, config.LOAD_MORE_SELECTOR)
+
+    target: Optional[Locator] = None
+    how = ""
+    for sel in candidates:
+        try:
+            loc = page.locator(sel)
+            n = min(loc.count(), 5)
+        except PWError:
+            continue
+        for i in range(n):
+            el = loc.nth(i)
+            try:
+                if el.is_visible() and el.is_enabled():
+                    target, how = el, sel
+                    break
+            except PWError:
+                continue
+        if target is not None:
+            break
+
+    if target is None:
+        # Icon-only arrow/chevron under the last row (no text or aria label).
+        try:
+            info = page.evaluate(_FIND_LOAD_MORE_JS, [SELECTORS["note_items"], _LOAD_MORE_MARK])
+        except PWError:
+            info = None
+        if info:
+            target = page.locator(f"[{_LOAD_MORE_MARK}]").first
+            how = f"geometric {info}"
+
+    if target is None:
+        return False
+    try:
+        target.scroll_into_view_if_needed(timeout=config.ACTION_TIMEOUT_MS)
+        target.click(timeout=config.ACTION_TIMEOUT_MS)
+    except PWError:
+        return False
+    if not _load_more_logged:
+        # Selector/geometry only — never note titles.
+        _log.info("Clicked notes-list load-more control (%s).", how)
+        _load_more_logged = True
+    page.wait_for_timeout(1500)
+    return True
+
+
+def _advance_list(page: Page) -> bool:
+    """Try to make more rows appear: load-more first, then scroll."""
+    if click_load_more(page):
+        return True
+    return scroll_notes_list(page)
+
+
 def collect_notes(page: Page, max_items: int, max_scroll_steps: int = None) -> List[NoteRef]:
-    """Collect notes with limited scrolling (dedupe by metadata id)."""
+    """Collect notes by scrolling and clicking load-more (dedupe by metadata id).
+
+    ``max_items`` is the per-run *work* budget and no longer caps how many list
+    rows are scanned; the scan walks until the list stops growing, the step
+    limit is hit, or config.MAX_LIST_ROWS is reached.
+    """
     max_scroll_steps = config.MAX_SCROLL_STEPS if max_scroll_steps is None else max_scroll_steps
+    row_cap = config.MAX_LIST_ROWS
     seen: Set[str] = set()
     collected: List[NoteRef] = []
     stagnant = 0
 
     for step in range(max_scroll_steps + 1):
-        batch = list_notes(page, max_items=max(max_items * 3, 50))
+        batch = list_notes(page, max_items=row_cap)
         grew = 0
         for note in batch:
             mid = note.metadata_id()
@@ -351,19 +494,39 @@ def collect_notes(page: Page, max_items: int, max_scroll_steps: int = None) -> L
             seen.add(mid)
             collected.append(note)
             grew += 1
-            if len(collected) >= max_items * 3:
-                break
-        if len(collected) >= max_items and grew == 0:
-            stagnant += 1
+        if len(collected) >= row_cap:
+            break
+        if grew:
+            stagnant = 0
         else:
-            stagnant = 0 if grew else stagnant + 1
-        if stagnant >= 2:
+            stagnant += 1
+        if stagnant >= 3:
             break
         if step >= max_scroll_steps:
             break
-        if not scroll_notes_list(page):
-            break
-    return collected[: max(max_items * 3, len(collected))]
+        # When scrolling stopped producing rows, prefer the explicit control.
+        if stagnant:
+            if not _advance_list(page):
+                break
+        elif not scroll_notes_list(page):
+            if not click_load_more(page):
+                break
+    return collected
+
+
+def _find_row(items: Sequence[Locator], note: NoteRef) -> Optional[Locator]:
+    want_title = _normalize(note.title)
+    for row in items:
+        try:
+            raw = row.inner_text(timeout=3000)
+        except PWError:
+            continue
+        title, host, _date, _lines = _parse_row_text(raw)
+        if _normalize(title) == want_title:
+            if note.host and host and _normalize(host) != _normalize(note.host):
+                continue
+            return row
+    return None
 
 
 def _normalize(s: str) -> str:
@@ -376,20 +539,20 @@ def open_note(page: Page, note: NoteRef) -> None:
     if not items:
         raise RuntimeError("Note list disappeared before opening a note")
 
-    target: Optional[Locator] = None
     # Prefer exact raw-text / title match over stale positional index.
-    want_title = _normalize(note.title)
-    for row in items:
-        try:
-            raw = row.inner_text(timeout=3000)
-        except PWError:
-            continue
-        title, host, date, _lines = _parse_row_text(raw)
-        if _normalize(title) == want_title:
-            if note.host and host and _normalize(host) != _normalize(note.host):
-                continue
-            target = row
+    target: Optional[Locator] = _find_row(items, note)
+    # Older rows may need the list re-expanded (load-more / scroll) after the
+    # app re-renders the list when a note is opened.
+    steps = 0
+    stalled = 0
+    while target is None and steps < config.MAX_SCROLL_STEPS and stalled < 3:
+        steps += 1
+        before = len(items)
+        if not _advance_list(page):
             break
+        items = _all_visible(page, SELECTORS["note_items"])
+        stalled = stalled + 1 if len(items) <= before else 0
+        target = _find_row(items, note)
     if target is None and 0 <= note.index < len(items):
         target = items[note.index]
     if target is None:

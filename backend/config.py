@@ -191,15 +191,31 @@ def browser_process_names() -> List[str]:
 # window regardless of this value.
 HEADLESS = _env_bool("ZOOM_HEADLESS", True)
 
+# Backfill mode (ZOOM_BACKFILL=1 or `sync.py --backfill`): walk the whole notes
+# list, clicking the list's load-more control, and raise the per-run budgets.
+# Explicit ZOOM_* values below still win over these backfill defaults.
+BACKFILL = _env_bool("ZOOM_BACKFILL", False)
+
 # Max note open/download attempts per run (work budget, not visibility ceiling).
-MAX_ITEMS = _env_int("ZOOM_MAX_ITEMS", 25, minimum=1, maximum=500)
+MAX_ITEMS = _env_int("ZOOM_MAX_ITEMS", 100 if BACKFILL else 25, minimum=1, maximum=500)
 
 # Stop scanning after this many consecutive already-known notes once the list
 # end has been reached (or scroll produces no new rows).
-STOP_AFTER_KNOWN = _env_int("ZOOM_STOP_AFTER_KNOWN", 3, minimum=1, maximum=100)
+STOP_AFTER_KNOWN = _env_int(
+    "ZOOM_STOP_AFTER_KNOWN", 100 if BACKFILL else 3, minimum=1, maximum=100
+)
 
-# Max scroll steps while collecting/scanning the notes list.
-MAX_SCROLL_STEPS = _env_int("ZOOM_MAX_SCROLL_STEPS", 30, minimum=0, maximum=200)
+# Max scroll / load-more steps while collecting/scanning the notes list.
+MAX_SCROLL_STEPS = _env_int(
+    "ZOOM_MAX_SCROLL_STEPS", 200 if BACKFILL else 30, minimum=0, maximum=500
+)
+
+# Hard ceiling on list rows read per scan (safety valve, not a page size).
+MAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)
+
+# Optional CSS/Playwright selector for the notes list's "load more" control,
+# tried before the built-in candidates (e.g. 'button[aria-label="Load more"]').
+LOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()
 
 # Timeouts (milliseconds).
 NAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)
@@ -224,7 +240,9 @@ STRICT_OPEN_VERIFY = _env_bool("ZOOM_STRICT_OPEN_VERIFY", True)
 # Run Playwright work in a child process so hung Edge can be killed as a tree.
 WORKER_ISOLATION = _env_bool("ZOOM_WORKER_ISOLATION", True)
 # Max seconds the parent waits for the browser worker (includes login wait headroom).
-WORKER_TIMEOUT_SECONDS = _env_int("ZOOM_WORKER_TIMEOUT_SECONDS", 1200, minimum=60, maximum=7200)
+WORKER_TIMEOUT_SECONDS = _env_int(
+    "ZOOM_WORKER_TIMEOUT_SECONDS", 3600 if BACKFILL else 1200, minimum=60, maximum=7200
+)
 
 # Absent-transcript backoff schedule in hours (comma-separated).
 _DEFAULT_BACKOFF_HOURS = "6,24,72,168"

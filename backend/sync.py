@@ -15,6 +15,7 @@ Exit codes:
   3 skipped (lock held by healthy peer)
 
     python sync.py
+    python sync.py --backfill # walk the whole list (load-more), bigger budgets
     python sync.py --worker   # internal: browser phase only (no lock)
 """
 
@@ -31,7 +32,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-import config
+# `--backfill` must be visible before config reads the environment; the
+# isolated worker child inherits it via os.environ.
+if "--backfill" in sys.argv[1:]:
+    os.environ["ZOOM_BACKFILL"] = "1"
+
+import config  # noqa: E402
 import lockfile
 import login as login_module
 import procs
@@ -627,6 +633,13 @@ def _run_isolated_worker(lock: lockfile.LockHandle) -> int:
 def run(*, worker: bool = False) -> int:
     setup_logging()
     log.info("=== Zoom notes sync starting%s ===", " (worker)" if worker else "")
+    if config.BACKFILL and not worker:
+        log.info(
+            "Backfill mode: max_items=%d max_scroll_steps=%d stop_after_known=%d",
+            config.MAX_ITEMS,
+            config.MAX_SCROLL_STEPS,
+            config.STOP_AFTER_KNOWN,
+        )
 
     try:
         config.validate_config()

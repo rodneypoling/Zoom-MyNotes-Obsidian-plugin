@@ -65,6 +65,11 @@ export default class ZoomMyNotesSyncPlugin extends Plugin {
       callback: () => void this.commandSync(),
     });
     this.addCommand({
+      id: "zoom-sync-backfill",
+      name: "Full backfill sync (walk entire notes list)",
+      callback: () => void this.commandSync(false, true),
+    });
+    this.addCommand({
       id: "zoom-sync-login",
       name: "Login (interactive SSO)",
       callback: () => void this.commandLogin(),
@@ -198,7 +203,7 @@ export default class ZoomMyNotesSyncPlugin extends Plugin {
     if (!py) throw new Error("Python not found — run Deploy wizard");
   }
 
-  async commandSync(quiet = false): Promise<void> {
+  async commandSync(quiet = false, backfill = false): Promise<void> {
     if (this.running || isRunning()) {
       if (!quiet) new Notice("Zoom sync already running");
       return;
@@ -210,10 +215,16 @@ export default class ZoomMyNotesSyncPlugin extends Plugin {
       return;
     }
 
-    this.setRunning(true, "syncing…");
-    if (!quiet) new Notice("Zoom sync started");
+    this.setRunning(true, backfill ? "backfilling…" : "syncing…");
+    if (!quiet) {
+      new Notice(
+        backfill
+          ? "Zoom full backfill started (may take a while; see Show log)"
+          : "Zoom sync started"
+      );
+    }
     try {
-      const result = await runSync(this.settings, this.vaultPath());
+      const result = await runSync(this.settings, this.vaultPath(), undefined, { backfill });
       await this.recordResult(result);
       const msg = `Zoom sync ${exitLabel(result.code)} (${Math.round(result.durationMs / 1000)}s)`;
       new Notice(msg);
@@ -386,6 +397,13 @@ class ZoomSyncSettingTab extends PluginSettingTab {
             desc: "Run the Python sync backend once.",
             action: () => {
               void this.plugin.commandSync();
+            },
+          },
+          {
+            name: "Full backfill sync",
+            desc: "Walk the entire My Notes list (clicking load-more) and download every note not yet saved.",
+            action: () => {
+              void this.plugin.commandSync(false, true);
             },
           },
           {
@@ -582,6 +600,12 @@ class ZoomSyncSettingTab extends PluginSettingTab {
         b
           .setButtonText("Sync now")
           .onClick(() => void this.plugin.commandSync())
+      )
+      .addButton((b) =>
+        b
+          .setButtonText("Full backfill")
+          .setTooltip("Walk the entire My Notes list and download older notes")
+          .onClick(() => void this.plugin.commandSync(false, true))
       )
       .addButton((b) =>
         b

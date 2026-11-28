@@ -137,6 +137,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Command | Action |
 | --- | --- |
 | Sync now | Run `sync.py` |
+| Full backfill sync (walk entire notes list) | Run `sync.py --backfill`: clicks the notes list's load-more control until the list ends and downloads every older note not yet saved (up to 100 per run) |
 | Login (interactive SSO) | Run `login.py` (visible browser) |
 | Open deploy wizard | Full backend + vault setup |
 | Show latest sync log | Tail `logs/sync-*.log` from the sync repo |
@@ -154,6 +155,19 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Auto-sync (minutes) | `0` (off) | While Obsidian is open; OS job covers background |
 | Background job name | `ZoomNotesSync` | Task Scheduler / LaunchAgent / cron marker |
 
+### Backend environment variables
+
+Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Windows: set it as a user environment variable, then **fully quit and reopen Obsidian** — running apps keep the environment they started with). The plugin's own settings (transcripts folder, headless, log titles) take precedence over the same-named variables.
+
+| Variable | Default (backfill) | Notes |
+| --- | --- | --- |
+| `ZOOM_MAX_ITEMS` | `25` (`100`) | Notes opened per run; older notes are picked up over successive runs |
+| `ZOOM_MAX_SCROLL_STEPS` | `30` (`200`) | Scroll / load-more steps while scanning the list |
+| `ZOOM_STOP_AFTER_KNOWN` | `3` (`100`) | Consecutive already-saved notes before stopping |
+| `ZOOM_MAX_LIST_ROWS` | `2000` | Safety ceiling on list rows scanned |
+| `ZOOM_LOAD_MORE_SELECTOR` | (built-in) | Selector for the list's load-more control, if auto-detection misses it |
+| `ZOOM_BACKFILL` | `0` | Same as `sync.py --backfill` |
+
 ## Privacy
 
 - Meeting titles are **not** written to logs unless you enable **Log meeting titles**.
@@ -169,6 +183,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Login / sync browser fails | Re-run deploy (installs Chromium on macOS/Linux; Edge on Windows). Override with env `ZOOM_BROWSER_CHANNEL` if needed |
 | macOS LaunchAgent failed | Check `~/Library/LaunchAgents/com.zoom-mynotes-sync.*.plist` and `logs/launchd-*.log` in the sync repo |
 | Linux cron failed | Ensure `crontab` is available; inspect `crontab -l` and `logs/cron-sync.log` |
+| Older notes never sync (scan stops at the same count) | Run **Full backfill sync**. The log line "Clicked notes-list load-more control" confirms the list was expanded; if it never appears, set `ZOOM_LOAD_MORE_SELECTOR` to the arrow button's selector |
 | No notes in vault | Confirm **Transcripts folder** and that sync exited successfully (Show latest sync log) |
 
 ## Development
