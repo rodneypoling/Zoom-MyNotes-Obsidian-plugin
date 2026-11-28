@@ -183,6 +183,7 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | Login / sync browser fails | Re-run deploy (installs Chromium on macOS/Linux; Edge on Windows). Override with env `ZOOM_BROWSER_CHANNEL` if needed |
 | macOS LaunchAgent failed | Check `~/Library/LaunchAgents/com.zoom-mynotes-sync.*.plist` and `logs/launchd-*.log` in the sync repo |
 | Linux cron failed | Ensure `crontab` is available; inspect `crontab -l` and `logs/cron-sync.log` |
+| Linux: “Playwright does not support chromium on …” during deploy | Update the plugin and re-run the Deploy wizard (v1.7.0 pins Playwright 1.65.2, which supports Ubuntu 26.04) |
 | Older notes never sync (scan stops at the same count) | Run **Full backfill sync**. The log line "Clicked notes-list load-more control" confirms the list was expanded; if it never appears, set `ZOOM_LOAD_MORE_SELECTOR` to the arrow button's selector |
 | No notes in vault | Confirm **Transcripts folder** and that sync exited successfully (Show latest sync log) |
 

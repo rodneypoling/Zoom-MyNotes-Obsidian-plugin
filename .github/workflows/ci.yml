@@ -15,9 +15,8 @@ jobs:
       matrix:
         # Each OS uses the browser the backend picks there:
         # Windows = Edge (msedge), macOS = Google Chrome, Linux = bundled Chromium.
-        # Linux pinned to 24.04: Playwright 1.55 (requirements.txt) cannot install
-        # Chromium on ubuntu-latest (26.04).
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        # Both Ubuntu LTS lines: 26.04 (ubuntu-latest) needs Playwright >= 1.56.
+        os: [ubuntu-latest, ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -54,3 +53,6 @@ jobs:
 
       - name: Backfill scan against mock notes list
         run: python backend/tests/test_backfill.py
+
+      - name: End-to-end capture (session, clipboard, download, re-login)
+        run: python backend/tests/test_capture.py

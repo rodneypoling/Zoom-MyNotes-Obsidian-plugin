@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- Stand-in for a Zoom note: list on the left, opened note on the right with a
+     top-right "More" (⋮) menu offering "Copy page content" (clipboard) and
+     "Download transcript" (file download). -->
+<html><head><meta charset="utf-8"><title>notes</title>
+<style>
+  body { display:flex; font-family:sans-serif; margin:0 }
+  #side { width:360px; height:100vh; overflow:auto }
+  #main { flex:1; position:relative; padding:16px }
+  #kebab { position:absolute; top:8px; right:8px }
+  [role=menu] { position:absolute; top:40px; right:8px; background:#eee; display:none }
+  [role=menuitem] { display:block; padding:6px 12px; cursor:pointer }
+  [role=listitem] { height:40px }
+</style></head>
+<body>
+<div id="side"><div>My Notes</div><div role="list" id="list"></div></div>
+<div id="main" hidden>
+  <h1 id="title"></h1>
+  <button id="kebab" aria-label="More" aria-haspopup="menu">⋮</button>
+  <div role="menu" id="menu">
+    <div role="menuitem" id="copy">Copy page content</div>
+    <div role="menuitem" id="dl">Download transcript</div>
+  </div>
+  <p id="body"></p>
+</div>
+<script>
+const notes = [];
+for (let i = 0; i < 5; i++) notes.push({ title: "Planning sync number " + i, date: "Jul " + (i + 1) + ", 2026" });
+const list = document.getElementById("list");
+let current = null;
+notes.forEach((n, i) => {
+  const d = document.createElement("div");
+  d.setAttribute("role", "listitem");
+  d.innerText = n.title + "\nHost: Someone\n" + n.date;
+  d.onclick = () => {
+    current = n;
+    document.getElementById("main").hidden = false;
+    document.getElementById("title").textContent = n.title;
+    document.getElementById("body").textContent = "Summary body for " + n.title + ". Decisions and action items.";
+  };
+  list.appendChild(d);
+});
+const menu = document.getElementById("menu");
+document.getElementById("kebab").onclick = () => { menu.style.display = "block"; };
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu.style.display = "none"; });
+document.getElementById("copy").onclick = async () => {
+  await navigator.clipboard.writeText("# " + current.title + "\n\nSummary body for " + current.title + ". Decisions and action items.");
+  menu.style.display = "none";
+};
+document.getElementById("dl").onclick = () => {
+  const blob = new Blob(["00:00 Speaker A: transcript line for " + current.title + "\n"], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "transcript.txt";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  menu.style.display = "none";
+};
+</script>
+</body></html>
