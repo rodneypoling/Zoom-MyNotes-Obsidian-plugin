@@ -1,6 +1,6 @@
 {
   "name": "zoom-mynotes-sync",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "Deploy and control Zoom Notes transcript sync from Obsidian",
   "main": "main.js",
   "scripts": {

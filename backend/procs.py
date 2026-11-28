@@ -84,61 +84,47 @@ def kill_by_command_token(
         pass
 
 
-def stop_playwright(playwright, timeout: float = 10.0) -> None:
-    """Call playwright.stop() on the same logical wait, bounded by timeout.
+def _bounded(fn, timeout: float, on_timeout=None) -> None:
+    """Run ``fn`` on the *calling* thread; fire ``on_timeout`` if it overruns.
 
-    Prefer calling this after browsers are already closed/killed. Uses a daemon
-    thread only as a last-resort timeout gate; the stop call itself may still
-    run in the background if it hangs.
+    Playwright's sync API is bound to the thread (greenlet) that started it, so
+    close()/stop() must not be called from a helper thread: there they raise
+    and the browser/driver is never shut down, which then breaks the next
+    ``sync_playwright().start()`` in this process (e.g. re-login). The watchdog
+    keeps the old hang protection: ``on_timeout`` (typically a scoped kill of
+    this run's browser processes) unblocks a hung close.
     """
+    timer = None
+    if on_timeout is not None and timeout and timeout > 0:
+        timer = threading.Timer(timeout, on_timeout)
+        timer.daemon = True
+        timer.start()
+    try:
+        fn()
+    except Exception:
+        pass
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
+def stop_playwright(playwright, timeout: float = 10.0, on_timeout=None) -> None:
+    """Stop the Playwright driver. Call after browsers are closed/killed."""
     if playwright is None:
         return
-    done = threading.Event()
-
-    def _stop():
-        try:
-            playwright.stop()
-        except Exception:
-            pass
-        finally:
-            done.set()
-
-    threading.Thread(target=_stop, daemon=True).start()
-    done.wait(timeout)
+    _bounded(playwright.stop, timeout, on_timeout)
 
 
-def close_context(context, timeout: float = 5.0) -> None:
+def close_context(context, timeout: float = 5.0, on_timeout=None) -> None:
     if context is None:
         return
-    done = threading.Event()
-
-    def _close():
-        try:
-            context.close()
-        except Exception:
-            pass
-        finally:
-            done.set()
-
-    threading.Thread(target=_close, daemon=True).start()
-    done.wait(timeout)
+    _bounded(context.close, timeout, on_timeout)
 
 
-def close_browser(browser, timeout: float = 5.0) -> None:
+def close_browser(browser, timeout: float = 5.0, on_timeout=None) -> None:
     if browser is None:
         return
-    done = threading.Event()
-
-    def _close():
-        try:
-            browser.close()
-        except Exception:
-            pass
-        finally:
-            done.set()
-
-    threading.Thread(target=_close, daemon=True).start()
-    done.wait(timeout)
+    _bounded(browser.close, timeout, on_timeout)
 
 
 class BrowserSession:
@@ -191,12 +177,15 @@ class BrowserSession:
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         return self
 
-    def stop(self) -> None:
-        close_context(self.context, timeout=4.0)
-        close_browser(self.browser, timeout=4.0)
+    def _force_kill(self) -> None:
         # Scoped force-kill for hung Edge/Chrome children from this run only.
         kill_by_command_token(self.run_token, self.process_names, timeout=30.0)
-        stop_playwright(self.playwright, timeout=8.0)
+
+    def stop(self) -> None:
+        close_context(self.context, timeout=4.0, on_timeout=self._force_kill)
+        close_browser(self.browser, timeout=4.0, on_timeout=self._force_kill)
+        self._force_kill()
+        stop_playwright(self.playwright, timeout=8.0, on_timeout=self._force_kill)
         self.page = None
         self.context = None
         self.browser = None

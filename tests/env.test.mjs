@@ -1,0 +1,58 @@
+// Checks buildEnv() ZOOM_* forwarding on the current OS.
+//   node tests/env.test.mjs
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import esbuild from "esbuild";
+
+const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "zoomsync-")), "runner.cjs");
+await esbuild.build({
+  entryPoints: ["src/runner.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  outfile: out,
+  logLevel: "silent",
+});
+const { buildEnv } = createRequire(import.meta.url)(out);
+
+const settings = {
+  syncRoot: "",
+  pythonPath: "",
+  outputFolder: "mynotes",
+  autoSyncMinutes: 0,
+  headless: true,
+  logTitles: false,
+  taskName: "ZoomNotesSync",
+  lastSyncAt: "",
+  lastExitCode: null,
+  lastStatus: "",
+};
+
+process.env.ZOOM_MAX_SCROLL_STEPS = "200";
+process.env.ZOOM_STOP_AFTER_KNOWN = "100";
+process.env.ZOOM_HEADLESS = "0"; // plugin setting must win
+process.env.ZOOM_SYNC_RUN_TOKEN = "parent-token"; // internal, must not leak
+process.env.UNRELATED_SECRET = "x";
+
+let env = buildEnv(settings, path.resolve("vault"));
+assert.equal(env.ZOOM_MAX_SCROLL_STEPS, "200");
+assert.equal(env.ZOOM_STOP_AFTER_KNOWN, "100");
+assert.equal(env.ZOOM_HEADLESS, "1");
+assert.equal(env.ZOOM_SYNC_RUN_TOKEN, undefined);
+assert.equal(env.UNRELATED_SECRET, undefined);
+assert.equal(env.ZOOM_TRANSCRIPTS_DIR, path.join(path.resolve("vault"), "mynotes"));
+
+const expectChannel = { win32: "msedge", darwin: "chrome" }[process.platform];
+assert.equal(env.ZOOM_BROWSER_CHANNEL, expectChannel);
+process.env.ZOOM_BROWSER_CHANNEL = "chromium";
+env = buildEnv(settings, path.resolve("vault"));
+assert.equal(env.ZOOM_BROWSER_CHANNEL, "chromium", "user channel override must win");
+
+// Extra env from the caller (e.g. login's ZOOM_HEADLESS=0) still overrides.
+env = buildEnv(settings, path.resolve("vault"), { ZOOM_HEADLESS: "0" });
+assert.equal(env.ZOOM_HEADLESS, "0");
+
+console.log(`env forwarding ok on ${process.platform}`);

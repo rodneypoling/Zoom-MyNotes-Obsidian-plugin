@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Minimal stand-in for the Zoom My Notes list: 75 rows render first, older rows
+     only appear when the icon-only arrow under the list is clicked (25 per click).
+     ?labeled=1 swaps the arrow for a "Load more" text button. -->
+<html><head><meta charset="utf-8"><title>notes</title></head>
+<body>
+<div>My Notes</div>
+<div id="wrap" style="height:600px;overflow:auto;width:420px">
+  <div id="list" role="list"></div>
+  <div id="footer" style="display:flex;gap:8px">
+    <!-- Decoy that sits closer to the list than the arrow and must never be clicked. -->
+    <button id="decoy" aria-label="New note" style="width:30px;height:20px">+</button>
+  </div>
+  <div><button id="more" style="width:30px;height:30px"><svg width="10" height="10"><path d="M0 0L5 5L10 0"/></svg></button></div>
+</div>
+<script>
+const TOTAL = 180;
+let n = 0;
+window.decoyClicks = 0;
+window.opened = "";
+const labeled = new URLSearchParams(location.search).get("labeled") === "1";
+const more = document.getElementById("more");
+if (labeled) more.textContent = "Load more";
+document.getElementById("decoy").onclick = () => { window.decoyClicks++; };
+function add(k) {
+  for (let i = 0; i < k && n < TOTAL; i++, n++) {
+    const id = n;
+    const d = document.createElement("div");
+    d.setAttribute("role", "listitem");
+    d.style.height = "40px";
+    d.innerText = "Meeting " + id + "\nHost: Someone\nJul " + (id % 28 + 1) + ", 2026";
+    d.onclick = () => { window.opened = "Meeting " + id; };
+    document.getElementById("list").appendChild(d);
+  }
+  if (n >= TOTAL) more.remove();
+}
+add(75);
+more.onclick = () => add(25);
+</script>
+</body></html>

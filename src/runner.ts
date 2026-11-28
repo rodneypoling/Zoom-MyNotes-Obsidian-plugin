@@ -75,6 +75,9 @@ export function cancelActive(): boolean {
   return true;
 }
 
+/** Set by the backend itself; never inherited from the parent environment. */
+const INTERNAL_ZOOM_VARS = new Set(["ZOOM_SYNC_RUN_TOKEN", "ZOOM_SYNC_WORKER"]);
+
 /**
  * Pass only non-identity env vars needed to locate executables and temp dirs.
  * Does not forward HOME/USERPROFILE/USERNAME or other identity-related values.
@@ -117,10 +120,21 @@ function baseChildEnv(): NodeJS.ProcessEnv {
     const v = process.env[k];
     if (v !== undefined) env[k] = v;
   }
+  // Forward the backend's own tuning knobs (ZOOM_MAX_ITEMS, ZOOM_MAX_SCROLL_STEPS,
+  // ZOOM_STOP_AFTER_KNOWN, ...) so user/system environment variables apply to
+  // "Sync now" the same way they do from a shell or the scheduled task.
+  // Values the plugin sets explicitly in buildEnv() still take precedence.
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (!/^ZOOM_/i.test(k)) continue;
+    if (INTERNAL_ZOOM_VARS.has(k.toUpperCase())) continue;
+    env[k.toUpperCase()] = v;
+  }
   return env;
 }
 
-function buildEnv(
+/** Exported for tests (tests/env.test.mjs). */
+export function buildEnv(
   settings: ZoomSyncSettings,
   vaultPath: string,
   extra?: NodeJS.ProcessEnv
@@ -135,8 +149,9 @@ function buildEnv(
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
     PYTHONUNBUFFERED: "1",
   };
-  // Only set channel when non-empty so Python can apply its own defaults.
-  if (channel) env.ZOOM_BROWSER_CHANNEL = channel;
+  // A user-supplied ZOOM_BROWSER_CHANNEL (forwarded above) wins; otherwise use the
+  // platform default. Only set when non-empty so Python can apply its own defaults.
+  if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
 
   // Keep Playwright browser binaries under the backend root (portable).
   // Do NOT override HOME on macOS/Linux — Chromium/Chrome need a normal home
@@ -247,21 +262,25 @@ export async function runProcess(opts: RunOptions): Promise<RunResult> {
 export async function runSync(
   settings: ZoomSyncSettings,
   vaultPath: string,
-  onLine?: RunOptions["onLine"]
+  onLine?: RunOptions["onLine"],
+  opts: { backfill?: boolean } = {}
 ): Promise<RunResult> {
   const root = resolveSyncRoot(settings);
   if (!looksLikeSyncRoot(root)) {
     throw new Error(`Invalid sync root (need sync.py): ${root || "(empty)"}`);
   }
   const py = resolvePython(settings);
+  const args = [path.join(root, "sync.py")];
+  if (opts.backfill) args.push("--backfill");
   return runProcess({
     kind: "sync",
     settings,
     vaultPath,
     command: py,
-    args: [path.join(root, "sync.py")],
+    args,
     cwd: root,
-    timeoutMs: 25 * 60 * 1000,
+    // Backfill worker may run up to 60 min (ZOOM_WORKER_TIMEOUT_SECONDS default).
+    timeoutMs: (opts.backfill ? 65 : 25) * 60 * 1000,
     onLine,
   });
 }
