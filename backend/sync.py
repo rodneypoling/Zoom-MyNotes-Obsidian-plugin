@@ -121,7 +121,8 @@ def _parse_meeting_date(
     date text (e.g. 'Monday Jul 20, 13:58-14:51'), else today.
     """
     now = (today or datetime.now()).date()
-    for text in (note.title or "", note.date or ""):
+    when = note.date or note.opened_date or ""
+    for text in (note.title or "", when):
         m = re.search(r"(20\d{2})-(\d{2})-(\d{2})", text)
         if m:
             try:
@@ -129,7 +130,7 @@ def _parse_meeting_date(
             except ValueError:
                 pass
 
-    raw = note.date or ""
+    raw = when
     m = re.search(
         r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+"
         r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+"
@@ -206,7 +207,7 @@ def _is_due(note: zoom_notes.NoteRef, index: IndexStore) -> bool:
 
 
 def _order_notes_for_processing(
-    notes: list[zoom_notes.NoteRef], index: IndexStore
+    notes: list[zoom_notes.NoteRef], index: IndexStore, scope: str = ""
 ) -> list[zoom_notes.NoteRef]:
     """Process every due note first (newest-first), then optional backfill candidates.
 
@@ -223,7 +224,7 @@ def _order_notes_for_processing(
 
     # Among known-only tail, optionally rotate from watermark for future backfill
     # discovery logging; we do not open known notes unless should_process says so.
-    marks = set(index.watermark_ids())
+    marks = set(index.watermark_ids(scope))
     if marks and known:
         cut = None
         for i, note in enumerate(known):
@@ -235,13 +236,46 @@ def _order_notes_for_processing(
     return due + known
 
 
-def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, stats: RunStats) -> int:
-    """Scan and download. Returns EXIT_OK or EXIT_DEGRADED."""
-    notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
-    notes = _order_notes_for_processing(notes, index)
-    stats.scanned = len(notes)
+def _scan_scope(source: str, list_type: str) -> str:
+    """Index scan-state key: "" for My Notes (original layout), else per list."""
+    if source == zoom_notes.SOURCE_SHARED:
+        return f"shared:{list_type or 'All types'}"
+    return ""
+
+
+def process_notes(
+    page,
+    index: IndexStore,
+    lock: lockfile.LockHandle | None,
+    stats: RunStats,
+    *,
+    source: str = zoom_notes.SOURCE_MY_NOTES,
+    list_type: str = "",
+) -> int:
+    """Scan one list and download. Returns EXIT_OK or EXIT_DEGRADED.
+
+    source="mynotes" walks the My Notes list (default). source="shared" walks
+    Home > Shared with me, filtered to list_type ("" = all types).
+    """
+    shared = source == zoom_notes.SOURCE_SHARED
+    scope = _scan_scope(source, list_type)
+    if shared:
+        where = f"Shared with me ({list_type or 'All types'})"
+        if not zoom_notes.open_shared_list(page, list_type):
+            log.info("%s: no notes listed.", where)
+            return EXIT_OK
+        notes = zoom_notes.collect_shared_notes(page, list_type)
+        open_fn = zoom_notes.open_shared_note
+    else:
+        where = "My Notes"
+        notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
+        open_fn = zoom_notes.open_note
+    notes = _order_notes_for_processing(notes, index, scope)
+    stats.scanned += len(notes)
     due_count = sum(1 for n in notes if _is_due(n, index))
-    log.info("Found %d note(s) after scan/scroll (%d due).", len(notes), due_count)
+    log.info("%s: found %d note(s) after scan/scroll (%d due).", where, len(notes), due_count)
+    if shared and not notes:
+        return EXIT_OK
     if not notes:
         if zoom_notes.is_logged_in(page):
             log.warning(
@@ -287,7 +321,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
         label = config.note_label(note.metadata_id(), note.title)
         log.info("Processing due note %s", label)
         try:
-            zoom_notes.open_note(page, note)
+            open_fn(page, note)
         except OpenMismatchError as exc:
             log.error("Open mismatch for %s: %s", label, exc)
             stats.failed += 1
@@ -301,7 +335,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_mismatch",
                 last_error=str(exc)[:300],
             )
@@ -318,7 +352,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_error",
                 last_error=str(exc)[:300],
             )
@@ -333,6 +367,10 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
 
         if not index.should_process(note_id) and not index.should_process(meta_id):
             log.info("Already have %s (resolved). Skipping.", label)
+            # Same note reached via another list/id (e.g. a different shared
+            # filter): record the alias so it isn't reopened on every run.
+            if meta_id != note_id:
+                index.add_alias(note_id, meta_id)
             consecutive_known += 1
             stats.skipped_known += 1
             if consecutive_known >= config.STOP_AFTER_KNOWN:
@@ -353,7 +391,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="error",
                 last_error=str(exc)[:300],
@@ -371,7 +409,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_DOWNLOADED,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 file=rel,
                 aliases=aliases,
                 size=result.size,
@@ -400,7 +438,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_NO_TRANSCRIPT,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="absent",
                 last_error=result.error,
@@ -418,7 +456,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="selector_broken",
                 last_error=result.error,
@@ -434,7 +472,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="retryable",
                 last_error=result.error,
@@ -446,14 +484,21 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     # Persist watermark so the next run can continue deeper into history.
     top_ids = [n.metadata_id() for n in notes[:5]]
     index.mark_scan(
+        scope=scope,
         last_run_at=datetime.now().isoformat(timespec="seconds"),
         watermark_ids=last_processed_ids or top_ids,
         last_top_ids=top_ids,
         reached_end=reached_end and consecutive_known >= config.STOP_AFTER_KNOWN,
-        last_scanned_count=stats.scanned,
+        last_scanned_count=len(notes),
         last_downloaded=stats.downloaded,
     )
     return EXIT_DEGRADED if degraded else EXIT_OK
+
+
+def _worse_exit(a: int, b: int) -> int:
+    """Combine per-list exit codes: hard failure > degraded > ok."""
+    rank = {EXIT_OK: 0, EXIT_DEGRADED: 1, EXIT_HARD: 2}
+    return a if rank.get(a, 0) >= rank.get(b, 0) else b
 
 
 def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
@@ -538,6 +583,25 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
         session.start()
         session = ensure_authenticated(session)
         code = process_notes(session.page, index, lock, stats)
+
+        if config.INCLUDE_SHARED and code != EXIT_HARD:
+            for list_type in config.shared_types() or [""]:
+                try:
+                    shared_code = process_notes(
+                        session.page,
+                        index,
+                        lock,
+                        stats,
+                        source=zoom_notes.SOURCE_SHARED,
+                        list_type=list_type,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.exception(
+                        "Shared with me (%s) failed: %s", list_type or "All types", exc
+                    )
+                    zoom_notes.save_diagnostics(session.page, "shared-list-error")
+                    shared_code = EXIT_DEGRADED
+                code = _worse_exit(code, shared_code)
 
         try:
             if session.context is not None:

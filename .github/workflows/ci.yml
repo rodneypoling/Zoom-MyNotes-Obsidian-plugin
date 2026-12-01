@@ -56,3 +56,6 @@ jobs:
 
       - name: End-to-end capture (session, clipboard, download, re-login)
         run: python backend/tests/test_capture.py
+
+      - name: Shared with me scan and capture against mock list
+        run: python backend/tests/test_shared.py

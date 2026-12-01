@@ -7,6 +7,11 @@ Workflow:
   4. Top-right ⋮ menu → "Download transcript" (the raw transcript, when available)
   5. Save one .md file: summary on top, raw transcript appended at the bottom
 
+Optionally (ZOOM_INCLUDE_SHARED=1) the same capture runs over Home >
+"Shared with me" (docs.zoom.us/shared): that list is a virtualized table,
+filtered by file type, and each row opens as its own /doc/<id> page, so the
+list is reopened for every note.
+
 Selectors are centralized and role/text based where possible.
 """
 
@@ -138,7 +143,7 @@ OPENED_TITLE_DENYLIST = {
 }
 
 _ID_FROM_URL = re.compile(
-    r"/notes/([A-Za-z0-9_\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\-]{6,})"
+    r"/(?:notes|doc)/([A-Za-z0-9_\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\-]{6,})"
 )
 
 
@@ -163,6 +168,10 @@ class OpenMismatchError(RuntimeError):
     """Opened note title does not match the intended list row."""
 
 
+SOURCE_MY_NOTES = "mynotes"
+SOURCE_SHARED = "shared"
+
+
 @dataclass
 class NoteRef:
     index: int
@@ -172,16 +181,29 @@ class NoteRef:
     note_id: str = ""
     url: str = ""
     raw_text: str = ""
+    # "mynotes" (My Notes list) or "shared" (Home > Shared with me).
+    source: str = SOURCE_MY_NOTES
+    # Shared list only: the file-type filter the row was listed under ("" = all).
+    list_type: str = ""
+    # Shared list only: occurrence of this title+sharer counted from the oldest
+    # row, so recurring meetings with the same title get distinct, stable ids.
+    dup_rank: int = 0
+    # Meeting date read from the opened note (shared rows list no meeting date).
+    opened_date: str = ""
 
     def stable_id(self) -> str:
         """Stable dedup key: prefer real note id, else hash of metadata."""
         if self.note_id:
             return self.note_id
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
-        return "h_" + hashlib.sha1(seed).hexdigest()[:16]
+        return self.metadata_id()
 
     def metadata_id(self) -> str:
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
+        if self.source == SOURCE_SHARED:
+            seed = (
+                f"shared|{self.list_type}|{self.title}|{self.host}|{self.dup_rank}"
+            ).encode("utf-8")
+        else:
+            seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
         return "h_" + hashlib.sha1(seed).hexdigest()[:16]
 
 
@@ -564,6 +586,295 @@ def open_note(page: Page, note: NoteRef) -> None:
     _wait_opened(page, note)
     note.url = page.url
     note.note_id = _note_id_from_url(page.url)
+
+
+# --- "Shared with me" list (docs.zoom.us/shared) ---------------------------
+
+# Finds the scroll container of the virtualized table and collects every row
+# (rows outside the viewport are unmounted, so it scrolls and merges by
+# aria-rowindex). Columns are located by header text, with positional fallback.
+_JS_SHARED_ROWS = r"""
+async (maxSteps) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const lastLine = (s) => {
+    const ls = (s || '').split('\n').map(x => x.trim()).filter(Boolean);
+    return ls.length ? ls[ls.length - 1] : '';
+  };
+  const headers = [...document.querySelectorAll('[role=columnheader]')]
+    .map(h => clean(h.innerText).toLowerCase());
+  const col = (name, fb) => {
+    const i = headers.findIndex(h => h === name || h.startsWith(name));
+    return i >= 0 ? i : fb;
+  };
+  const iName = col('name', 1), iBy = col('shared by', 2), iWhen = col('shared time', 3);
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  if (!first) return [];
+  let sc = first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  const seen = new Map();
+  const grab = () => {
+    for (const r of document.querySelectorAll('[role=row][aria-rowindex]')) {
+      const idx = Number(r.getAttribute('aria-rowindex'));
+      if (!Number.isFinite(idx) || seen.has(idx)) continue;
+      const cells = [...r.querySelectorAll('[role=cell]')];
+      seen.set(idx, {
+        index: idx,
+        title: clean(cells[iName] && cells[iName].innerText),
+        sharedBy: lastLine(cells[iBy] && cells[iBy].innerText),
+        sharedTime: clean(cells[iWhen] && cells[iWhen].innerText),
+      });
+    }
+  };
+  if (sc) { sc.scrollTop = 0; await sleep(300); }
+  grab();
+  let stall = 0;
+  for (let step = 0; sc && step < maxSteps && stall < 3; step++) {
+    const before = sc.scrollTop, n = seen.size;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(350);
+    grab();
+    stall = (sc.scrollTop === before && seen.size === n) ? stall + 1 : 0;
+  }
+  if (sc) sc.scrollTop = 0;
+  return [...seen.values()].sort((a, b) => a.index - b.index);
+}
+"""
+
+# Scrolls the virtualized table until the row with aria-rowindex == idx is
+# mounted, then centers it. Returns true when the row is on screen.
+_JS_SCROLL_TO_ROW = r"""
+async ([idx, maxSteps]) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const sel = `[role=row][aria-rowindex="${idx}"]`;
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  let sc = first && first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  if (!sc) return !!document.querySelector(sel);
+  sc.scrollTop = 0;
+  await sleep(250);
+  for (let step = 0; step < maxSteps; step++) {
+    const r = document.querySelector(sel);
+    if (r) { r.scrollIntoView({block: 'center'}); await sleep(250); return true; }
+    const before = sc.scrollTop;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(250);
+    if (sc.scrollTop === before) break;
+  }
+  return !!document.querySelector(sel);
+}
+"""
+
+# "Monday Nov 30, 12:59 - 14:01" under the title of an opened meeting summary.
+_MEETING_WHEN_RE = re.compile(
+    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}"
+    r"(?:,?\s*\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})?",
+    re.IGNORECASE,
+)
+
+
+def dismiss_dialogs(page: Page) -> int:
+    """Close pop-up dialogs (e.g. the Canvas welcome survey) via their Close button.
+
+    Only a button labelled "Close" inside a visible role=dialog is clicked, so no
+    survey answer or other choice is ever submitted. Returns how many were closed.
+    """
+    closed = 0
+    try:
+        dialogs = page.locator('[role="dialog"]')
+        count = min(dialogs.count(), 5)
+    except PWError:
+        return 0
+    for i in range(count):
+        try:
+            dlg = dialogs.nth(i)
+            if not dlg.is_visible():
+                continue
+            btn = dlg.locator('button[aria-label="Close" i]')
+            if btn.count() and btn.first.is_visible():
+                if _safe_click(btn.first, timeout_ms=3000) is None:
+                    closed += 1
+                    page.wait_for_timeout(300)
+        except PWError:
+            continue
+    return closed
+
+
+def _wait_for_shared_rows(page: Page, timeout_ms: int) -> bool:
+    try:
+        page.locator('[role="row"][aria-rowindex]').first.wait_for(
+            state="visible", timeout=timeout_ms
+        )
+        return True
+    except (PWTimeoutError, PWError):
+        return False
+
+
+def _select_shared_type(page: Page, list_type: str) -> None:
+    """Pick a 'Select file type' option; raises when the filter can't be applied."""
+    combo = page.get_by_role("combobox", name=re.compile(r"file\s*type", re.I))
+    try:
+        combo.first.wait_for(state="visible", timeout=config.ACTION_TIMEOUT_MS)
+    except (PWTimeoutError, PWError) as exc:
+        raise RuntimeError("Shared with me: file type filter not found") from exc
+    try:
+        if _clean(combo.first.inner_text(timeout=2000)).lower() == list_type.lower():
+            return
+    except PWError:
+        pass
+
+    err = _safe_click(combo.first)
+    if err:
+        raise RuntimeError(f"Shared with me: could not open file type filter: {err}")
+    option = page.get_by_role("option", name=list_type, exact=True)
+    try:
+        option.first.wait_for(state="visible", timeout=5000)
+    except (PWTimeoutError, PWError) as exc:
+        _dismiss_menu(page)
+        raise RuntimeError(
+            f"Shared with me: no file type option named {list_type!r}"
+        ) from exc
+    err = _safe_click(option.first)
+    if err:
+        _dismiss_menu(page)
+        raise RuntimeError(f"Shared with me: could not pick {list_type!r}: {err}")
+    page.wait_for_timeout(1500)
+    try:
+        shown = _clean(combo.first.inner_text(timeout=2000))
+    except PWError:
+        shown = ""
+    if shown.lower() != list_type.lower():
+        _dismiss_menu(page)
+        raise RuntimeError(
+            f"Shared with me: file type filter shows {shown!r}, expected {list_type!r}"
+        )
+
+
+def open_shared_list(page: Page, list_type: str = "") -> bool:
+    """Load Home > Shared with me, filtered to list_type. True when rows show.
+
+    The filter resets on every page load, so it is re-applied each time.
+    """
+    page.goto(config.SHARED_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_for_shared_rows(page, config.ACTION_TIMEOUT_MS)
+    dismiss_dialogs(page)
+    if list_type:
+        _select_shared_type(page, list_type)
+    # An empty filtered list has no rows at all; that is not an error.
+    return _wait_for_shared_rows(page, 5000)
+
+
+def _shared_rows(page: Page) -> List[dict]:
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    rows = page.evaluate(_JS_SHARED_ROWS, steps) or []
+    return [r for r in rows if isinstance(r, dict) and _clean(r.get("title", ""))]
+
+
+def collect_shared_notes(page: Page, list_type: str = "") -> List[NoteRef]:
+    """Read every row of the (already open) Shared with me list as NoteRefs."""
+    rows = _shared_rows(page)[: config.MAX_LIST_ROWS]
+    notes: List[NoteRef] = []
+    for r in rows:
+        title = _clean(r.get("title", ""))
+        if _is_nav_title(title):
+            continue
+        notes.append(
+            NoteRef(
+                index=int(r.get("index", len(notes))),
+                title=title,
+                host=_strip_avatar_initials(r.get("sharedBy", "")),
+                raw_text=" | ".join(
+                    _clean(r.get(k, "")) for k in ("title", "sharedBy", "sharedTime")
+                ),
+                source=SOURCE_SHARED,
+                list_type=list_type,
+            )
+        )
+    # Newest rows are on top; rank duplicates from the bottom (oldest = 0) so a
+    # newly shared instance of a recurring meeting doesn't shift existing ids.
+    counts: dict = {}
+    for note in reversed(notes):
+        key = (note.title.lower(), note.host.lower())
+        note.dup_rank = counts.get(key, 0)
+        counts[key] = note.dup_rank + 1
+    return notes
+
+
+def _strip_avatar_initials(name: str) -> str:
+    """'AS Alec Schweikert' -> 'Alec Schweikert' (avatar initials prefix the name)."""
+    parts = _clean(name).split(" ")
+    if len(parts) >= 2 and parts[0].isupper() and 1 <= len(parts[0]) <= 3:
+        rest = [w for w in parts[1:] if w]
+        if "".join(w[0] for w in rest).upper().startswith(parts[0]):
+            return " ".join(rest)
+    return _clean(name)
+
+
+def _shared_row_matches(row: dict, note: NoteRef) -> bool:
+    return (
+        _normalize(row.get("title", "")) == _normalize(note.title)
+        and _normalize(_strip_avatar_initials(row.get("sharedBy", "")))
+        == _normalize(note.host)
+    )
+
+
+def _locate_shared_row(page: Page, note: NoteRef) -> int:
+    """Return the current aria-rowindex for note (the list may have shifted)."""
+    # Rows matching title + sharer, top-to-bottom (newest first).
+    same = [r for r in _shared_rows(page) if _shared_row_matches(r, note)]
+    # dup_rank counts from the bottom (oldest = 0).
+    pos = len(same) - 1 - note.dup_rank
+    if not same or pos < 0:
+        raise RuntimeError(f"Shared row for {note.title!r} is no longer listed")
+    return int(same[pos]["index"])
+
+
+def read_meeting_when(page: Page) -> str:
+    """Meeting day/time text shown under an opened note's title ('' if none)."""
+    try:
+        text = page.evaluate(
+            "() => (document.body && document.body.innerText || '').slice(0, 6000)"
+        )
+    except PWError:
+        return ""
+    m = _MEETING_WHEN_RE.search(text or "")
+    return _clean(m.group(0)) if m else ""
+
+
+def open_shared_note(page: Page, note: NoteRef) -> None:
+    """Open a Shared with me row (navigates to its /doc/<id> page) and verify it."""
+    if not open_shared_list(page, note.list_type):
+        raise RuntimeError("Shared with me list is empty or did not load")
+    idx = _locate_shared_row(page, note)
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
+        raise RuntimeError(f"Could not scroll to shared row for {note.title!r}")
+
+    row = page.locator(f'[role="row"][aria-rowindex="{idx}"]').first
+    link = row.get_by_role("link").first
+    target = link if link.count() else row
+    err = _safe_click(target)
+    if err:
+        raise RuntimeError(f"Could not open shared note {note.title!r}: {err}")
+    try:
+        page.wait_for_url(re.compile(r"/doc/"), timeout=config.NAV_TIMEOUT_MS)
+    except (PWTimeoutError, PWError) as exc:
+        raise RuntimeError(f"Shared note {note.title!r} did not open") from exc
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_opened(page, note)
+    note.url = page.url
+    note.note_id = _note_id_from_url(page.url)
+    note.opened_date = read_meeting_when(page)
 
 
 def _titles_compatible(want: str, shown: str) -> bool:

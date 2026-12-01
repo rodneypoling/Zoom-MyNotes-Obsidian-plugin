@@ -1,0 +1,143 @@
+<!doctype html>
+<!-- Stand-in for Zoom Canvas Home > "Shared with me" (docs.zoom.us/shared):
+     a welcome dialog, a "Select file type" filter, and a virtualized table
+     (only rows near the viewport are mounted, keyed by aria-rowindex). Clicking
+     a name opens the note as its own /doc/<id> page with a "More menu" offering
+     "Copy page content" and, for shared My Notes only, "Download transcript". -->
+<html><head><meta charset="utf-8"><title>Shared with me</title>
+<style>
+  body { font-family:sans-serif; margin:0 }
+  #scroller { height:420px; overflow:auto; position:relative; width:900px }
+  #spacer { position:relative }
+  [role=row][aria-rowindex] { position:absolute; left:0; right:0; height:52px; display:flex }
+  [role=cell], [role=columnheader] { width:200px; overflow:hidden }
+  [role=listbox] { display:none; position:absolute; top:40px; left:600px; background:#eee; z-index:5 }
+  [role=option] { padding:6px 12px; cursor:pointer }
+  [role=dialog] { position:fixed; inset:60px; background:#ddd; padding:20px }
+  #doc { padding:16px; position:relative }
+  [role=menu] { position:absolute; top:40px; right:8px; background:#eee; display:none }
+  [role=menuitem] { display:block; padding:6px 12px; cursor:pointer }
+</style></head>
+<body>
+<div id="home">
+  <div role="tablist"><div role="tab" aria-selected="false">Recent</div><div role="tab" aria-selected="true">Shared with me</div></div>
+  <button role="combobox" aria-label="Select file type" id="combo">All types</button>
+  <div role="listbox" id="types"></div>
+  <div role="table">
+    <div role="row" style="display:flex">
+      <div role="columnheader"></div><div role="columnheader">Name</div><div role="columnheader">Shared by</div>
+      <div role="columnheader">Shared time</div><div role="columnheader">Last modified</div>
+    </div>
+    <div id="scroller"><div id="spacer"></div></div>
+  </div>
+</div>
+<div id="doc" hidden>
+  <button aria-label="Back">Back</button>
+  <button aria-label="More menu" aria-haspopup="menu" id="kebab" style="position:absolute;top:8px;right:8px">⋯</button>
+  <div role="menu" id="menu">
+    <div role="menuitem" id="copy">Copy page content</div>
+    <div role="menuitem" id="dl">Download transcript</div>
+  </div>
+  <h1 id="title"></h1>
+  <div id="meta"></div>
+  <p id="body"></p>
+</div>
+<div role="dialog" id="welcome">
+  Hello. Tell us more about yourself.
+  <button id="decoy">Next</button>
+  <button aria-label="Close" id="close">x</button>
+</div>
+<script>
+window.decoyClicks = 0;
+const ROW_H = 52;
+const all = [];
+// Newest first, like Zoom. Three "Weekly sync" instances from the same sharer.
+for (let i = 0; i < 40; i++) {
+  const type = i % 5 === 4 ? "Doc" : (i === 7 ? "My Notes" : "Meeting summaries");
+  let title = "Shared meeting " + i;
+  if (i === 3 || i === 12 || i === 30) title = "Weekly sync";
+  all.push({ id: "docid" + String(1000 + i), title, by: i % 2 ? "Alec Schweikert" : "Stephanie Minor",
+             when: i + " days ago", type, day: 1 + (i % 27) });
+}
+const weekly = all.filter(n => n.title === "Weekly sync");
+weekly.forEach(n => { n.by = "Alec Schweikert"; });
+let filter = "All types";
+let rows = all.slice();
+
+const scroller = document.getElementById("scroller");
+const spacer = document.getElementById("spacer");
+function render() {
+  spacer.style.height = (rows.length * ROW_H) + "px";
+  spacer.innerHTML = "";
+  const first = Math.max(0, Math.floor(scroller.scrollTop / ROW_H) - 2);
+  const last = Math.min(rows.length, first + Math.ceil(scroller.clientHeight / ROW_H) + 4);
+  for (let i = first; i < last; i++) {
+    const n = rows[i];
+    const r = document.createElement("div");
+    r.setAttribute("role", "row");
+    r.setAttribute("aria-rowindex", String(i));
+    r.style.top = (i * ROW_H) + "px";
+    r.innerHTML = '<div role="cell"><button role="checkbox"></button></div>' +
+      '<div role="cell"><a href="#">' + n.title + '</a></div>' +
+      '<div role="cell"><span>' + n.by.split(" ").map(w => w[0]).join("") + '</span> ' + n.by + '</div>' +
+      '<div role="cell">' + n.when + '</div><div role="cell">' + n.when + '</div>';
+    r.querySelector("a").onclick = (e) => { e.preventDefault(); openDoc(n); };
+    spacer.appendChild(r);
+  }
+}
+scroller.addEventListener("scroll", render);
+
+const combo = document.getElementById("combo");
+const types = document.getElementById("types");
+["All types", "Doc", "Data table", "Meeting agendas", "Meeting summaries", "My Notes"].forEach(t => {
+  const o = document.createElement("div");
+  o.setAttribute("role", "option");
+  o.textContent = t;
+  o.onclick = () => {
+    filter = t;
+    combo.textContent = t;
+    rows = t === "All types" ? all.slice() : all.filter(n => n.type === t);
+    types.style.display = "none";
+    scroller.scrollTop = 0;
+    render();
+  };
+  types.appendChild(o);
+});
+combo.onclick = () => { types.style.display = "block"; };
+
+document.getElementById("close").onclick = () => document.getElementById("welcome").remove();
+document.getElementById("decoy").onclick = () => { window.decoyClicks++; };
+
+let current = null;
+function openDoc(n) {
+  current = n;
+  history.pushState({}, "", "/doc/" + n.id);
+  document.getElementById("home").hidden = true;
+  const doc = document.getElementById("doc");
+  doc.hidden = false;
+  document.getElementById("title").textContent = n.title;
+  document.getElementById("meta").textContent =
+    (n.type === "My Notes" ? "My Notes" : "Meeting summary") + " -Monday Nov " + n.day + ", 12:59 - 14:01";
+  document.getElementById("body").textContent = "Summary body for " + n.title + " (" + n.id + ").";
+  document.getElementById("dl").style.display = n.type === "My Notes" ? "block" : "none";
+}
+const menu = document.getElementById("menu");
+document.getElementById("kebab").onclick = () => { menu.style.display = "block"; };
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu.style.display = "none"; });
+document.getElementById("copy").onclick = async () => {
+  await navigator.clipboard.writeText("# " + current.title + "\n\nSummary body for " + current.title + " (" + current.id + ").");
+  menu.style.display = "none";
+};
+document.getElementById("dl").onclick = () => {
+  const blob = new Blob(["00:00 Speaker A: transcript line for " + current.title + "\n"], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "transcript.txt";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  menu.style.display = "none";
+};
+render();
+</script>
+</body></html>

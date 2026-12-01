@@ -153,6 +153,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Transcripts folder | `mynotes` | Vault-relative |
 | Headless sync | on | Login always opens a window |
 | Auto-sync (minutes) | `0` (off) | While Obsidian is open; OS job covers background |
+| Include notes shared with me | off | Also sync Home → **Shared with me** (see [Notes shared with me](#notes-shared-with-me)) |
 | Background job name | `ZoomNotesSync` | Task Scheduler / LaunchAgent / cron marker |
 
 ### Backend environment variables
@@ -167,6 +168,27 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | `ZOOM_MAX_LIST_ROWS` | `2000` | Safety ceiling on list rows scanned |
 | `ZOOM_LOAD_MORE_SELECTOR` | (built-in) | Selector for the list's load-more control, if auto-detection misses it |
 | `ZOOM_BACKFILL` | `0` | Same as `sync.py --backfill` |
+| `ZOOM_INCLUDE_SHARED` | `0` | Also sync Shared with me (the plugin setting sets this) |
+| `ZOOM_SHARED_TYPES` | `Meeting summaries,My Notes` | Shared with me file-type filters to walk, in order; empty = one pass over All types |
+| `ZOOM_SHARED_URL` | `https://docs.zoom.us/shared` | Shared with me list URL |
+
+## Notes shared with me
+
+Turn on **Include notes shared with me** to also sync notes other people shared
+with you, such as the AI Companion meeting summary from a call someone else
+hosted. After the My Notes list, each sync opens Home → **Shared with me**
+(`docs.zoom.us/shared`) once per file type in `ZOOM_SHARED_TYPES` (default
+*Meeting summaries*, then *My Notes*) and saves each new note the same way.
+
+- Shared notes go to the same transcripts folder and month subfolders, dated by
+  the meeting date shown on the note.
+- A host's shared meeting summary usually has no **Download transcript**
+  option, so only the summary is saved. Shared My Notes keep their transcript
+  when the sharer allows it.
+- Each shared note is opened from the list, so with many shared notes the first
+  syncs take a few runs to catch up (`ZOOM_MAX_ITEMS` notes per list per run, or
+  use **Full backfill sync**).
+- Changing the setting also updates the background job, if it has been deployed.
 
 ## Privacy
 

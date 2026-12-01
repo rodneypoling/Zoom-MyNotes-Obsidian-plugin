@@ -155,16 +155,16 @@ def save_storage_state(context) -> None:
     tmp.replace(STORAGE_STATE)
 
 
-def validate_notes_url(url: str = None) -> str:
-    """Validate NOTES_URL is https and on an allowed Zoom host. Returns the URL."""
+def validate_notes_url(url: str = None, *, name: str = "ZOOM_NOTES_URL") -> str:
+    """Validate a list URL is https and on an allowed Zoom host. Returns the URL."""
     candidate = (url if url is not None else NOTES_URL).strip()
     parsed = urlparse(candidate)
     if parsed.scheme.lower() != "https":
-        raise ValueError(f"ZOOM_NOTES_URL must be https, got scheme={parsed.scheme!r}")
+        raise ValueError(f"{name} must be https, got scheme={parsed.scheme!r}")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise ValueError(
-            f"ZOOM_NOTES_URL host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
+            f"{name} host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
         )
     return candidate
 
@@ -216,6 +216,27 @@ MAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)
 # Optional CSS/Playwright selector for the notes list's "load more" control,
 # tried before the built-in candidates (e.g. 'button[aria-label="Load more"]').
 LOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()
+
+# --- "Shared with me" -------------------------------------------------------
+# Also sync notes other people shared with you (Home > "Shared with me" at
+# docs.zoom.us/shared): meeting summaries from calls someone else hosted, and
+# My Notes they shared. Off by default. Shared summaries usually have no
+# downloadable transcript, so only the summary content is saved for those.
+INCLUDE_SHARED = _env_bool("ZOOM_INCLUDE_SHARED", False)
+_DEFAULT_SHARED_URL = "https://docs.zoom.us/shared"
+SHARED_URL = os.environ.get("ZOOM_SHARED_URL", _DEFAULT_SHARED_URL)
+
+# Which "Select file type" filters to walk on the Shared with me list, in order
+# (comma-separated, matched against the filter's option labels). Empty means
+# "All types" in one pass (includes plain docs, not just meeting notes).
+_DEFAULT_SHARED_TYPES = "Meeting summaries,My Notes"
+
+
+def shared_types() -> List[str]:
+    raw = os.environ.get("ZOOM_SHARED_TYPES")
+    if raw is None:
+        raw = _DEFAULT_SHARED_TYPES
+    return [t.strip() for t in raw.split(",") if t.strip()]
 
 # Timeouts (milliseconds).
 NAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)
@@ -294,6 +315,8 @@ def note_label(note_id: str, title: str = "") -> str:
 def validate_config() -> None:
     """Validate configuration early; raise ValueError on bad values."""
     validate_notes_url(NOTES_URL)
+    if INCLUDE_SHARED:
+        validate_notes_url(SHARED_URL, name="ZOOM_SHARED_URL")
     # Touch validated ints already parsed at import; re-check backoff.
     absent_backoff_hours()
     if not ALLOWED_HOSTS:

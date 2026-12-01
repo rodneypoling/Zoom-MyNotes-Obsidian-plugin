@@ -302,7 +302,8 @@ def _parse_meeting_date(
     date text (e.g. 'Monday Jul 20, 13:58-14:51'), else today.
     """
     now = (today or datetime.now()).date()
-    for text in (note.title or "", note.date or ""):
+    when = note.date or note.opened_date or ""
+    for text in (note.title or "", when):
         m = re.search(r"(20\\d{2})-(\\d{2})-(\\d{2})", text)
         if m:
             try:
@@ -310,7 +311,7 @@ def _parse_meeting_date(
             except ValueError:
                 pass
 
-    raw = note.date or ""
+    raw = when
     m = re.search(
         r"\\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\s+"
         r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+"
@@ -387,7 +388,7 @@ def _is_due(note: zoom_notes.NoteRef, index: IndexStore) -> bool:
 
 
 def _order_notes_for_processing(
-    notes: list[zoom_notes.NoteRef], index: IndexStore
+    notes: list[zoom_notes.NoteRef], index: IndexStore, scope: str = ""
 ) -> list[zoom_notes.NoteRef]:
     """Process every due note first (newest-first), then optional backfill candidates.
 
@@ -404,7 +405,7 @@ def _order_notes_for_processing(
 
     # Among known-only tail, optionally rotate from watermark for future backfill
     # discovery logging; we do not open known notes unless should_process says so.
-    marks = set(index.watermark_ids())
+    marks = set(index.watermark_ids(scope))
     if marks and known:
         cut = None
         for i, note in enumerate(known):
@@ -416,13 +417,46 @@ def _order_notes_for_processing(
     return due + known
 
 
-def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, stats: RunStats) -> int:
-    """Scan and download. Returns EXIT_OK or EXIT_DEGRADED."""
-    notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
-    notes = _order_notes_for_processing(notes, index)
-    stats.scanned = len(notes)
+def _scan_scope(source: str, list_type: str) -> str:
+    """Index scan-state key: "" for My Notes (original layout), else per list."""
+    if source == zoom_notes.SOURCE_SHARED:
+        return f"shared:{list_type or 'All types'}"
+    return ""
+
+
+def process_notes(
+    page,
+    index: IndexStore,
+    lock: lockfile.LockHandle | None,
+    stats: RunStats,
+    *,
+    source: str = zoom_notes.SOURCE_MY_NOTES,
+    list_type: str = "",
+) -> int:
+    """Scan one list and download. Returns EXIT_OK or EXIT_DEGRADED.
+
+    source="mynotes" walks the My Notes list (default). source="shared" walks
+    Home > Shared with me, filtered to list_type ("" = all types).
+    """
+    shared = source == zoom_notes.SOURCE_SHARED
+    scope = _scan_scope(source, list_type)
+    if shared:
+        where = f"Shared with me ({list_type or 'All types'})"
+        if not zoom_notes.open_shared_list(page, list_type):
+            log.info("%s: no notes listed.", where)
+            return EXIT_OK
+        notes = zoom_notes.collect_shared_notes(page, list_type)
+        open_fn = zoom_notes.open_shared_note
+    else:
+        where = "My Notes"
+        notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
+        open_fn = zoom_notes.open_note
+    notes = _order_notes_for_processing(notes, index, scope)
+    stats.scanned += len(notes)
     due_count = sum(1 for n in notes if _is_due(n, index))
-    log.info("Found %d note(s) after scan/scroll (%d due).", len(notes), due_count)
+    log.info("%s: found %d note(s) after scan/scroll (%d due).", where, len(notes), due_count)
+    if shared and not notes:
+        return EXIT_OK
     if not notes:
         if zoom_notes.is_logged_in(page):
             log.warning(
@@ -468,7 +502,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
         label = config.note_label(note.metadata_id(), note.title)
         log.info("Processing due note %s", label)
         try:
-            zoom_notes.open_note(page, note)
+            open_fn(page, note)
         except OpenMismatchError as exc:
             log.error("Open mismatch for %s: %s", label, exc)
             stats.failed += 1
@@ -482,7 +516,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_mismatch",
                 last_error=str(exc)[:300],
             )
@@ -499,7 +533,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_error",
                 last_error=str(exc)[:300],
             )
@@ -514,6 +548,10 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
 
         if not index.should_process(note_id) and not index.should_process(meta_id):
             log.info("Already have %s (resolved). Skipping.", label)
+            # Same note reached via another list/id (e.g. a different shared
+            # filter): record the alias so it isn't reopened on every run.
+            if meta_id != note_id:
+                index.add_alias(note_id, meta_id)
             consecutive_known += 1
             stats.skipped_known += 1
             if consecutive_known >= config.STOP_AFTER_KNOWN:
@@ -534,7 +572,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="error",
                 last_error=str(exc)[:300],
@@ -552,7 +590,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_DOWNLOADED,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 file=rel,
                 aliases=aliases,
                 size=result.size,
@@ -581,7 +619,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_NO_TRANSCRIPT,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="absent",
                 last_error=result.error,
@@ -599,7 +637,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="selector_broken",
                 last_error=result.error,
@@ -615,7 +653,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="retryable",
                 last_error=result.error,
@@ -627,14 +665,21 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     # Persist watermark so the next run can continue deeper into history.
     top_ids = [n.metadata_id() for n in notes[:5]]
     index.mark_scan(
+        scope=scope,
         last_run_at=datetime.now().isoformat(timespec="seconds"),
         watermark_ids=last_processed_ids or top_ids,
         last_top_ids=top_ids,
         reached_end=reached_end and consecutive_known >= config.STOP_AFTER_KNOWN,
-        last_scanned_count=stats.scanned,
+        last_scanned_count=len(notes),
         last_downloaded=stats.downloaded,
     )
     return EXIT_DEGRADED if degraded else EXIT_OK
+
+
+def _worse_exit(a: int, b: int) -> int:
+    """Combine per-list exit codes: hard failure > degraded > ok."""
+    rank = {EXIT_OK: 0, EXIT_DEGRADED: 1, EXIT_HARD: 2}
+    return a if rank.get(a, 0) >= rank.get(b, 0) else b
 
 
 def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
@@ -719,6 +764,25 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
         session.start()
         session = ensure_authenticated(session)
         code = process_notes(session.page, index, lock, stats)
+
+        if config.INCLUDE_SHARED and code != EXIT_HARD:
+            for list_type in config.shared_types() or [""]:
+                try:
+                    shared_code = process_notes(
+                        session.page,
+                        index,
+                        lock,
+                        stats,
+                        source=zoom_notes.SOURCE_SHARED,
+                        list_type=list_type,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.exception(
+                        "Shared with me (%s) failed: %s", list_type or "All types", exc
+                    )
+                    zoom_notes.save_diagnostics(session.page, "shared-list-error")
+                    shared_code = EXIT_DEGRADED
+                code = _worse_exit(code, shared_code)
 
         try:
             if session.context is not None:
@@ -1033,16 +1097,16 @@ def save_storage_state(context) -> None:
     tmp.replace(STORAGE_STATE)
 
 
-def validate_notes_url(url: str = None) -> str:
-    """Validate NOTES_URL is https and on an allowed Zoom host. Returns the URL."""
+def validate_notes_url(url: str = None, *, name: str = "ZOOM_NOTES_URL") -> str:
+    """Validate a list URL is https and on an allowed Zoom host. Returns the URL."""
     candidate = (url if url is not None else NOTES_URL).strip()
     parsed = urlparse(candidate)
     if parsed.scheme.lower() != "https":
-        raise ValueError(f"ZOOM_NOTES_URL must be https, got scheme={parsed.scheme!r}")
+        raise ValueError(f"{name} must be https, got scheme={parsed.scheme!r}")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise ValueError(
-            f"ZOOM_NOTES_URL host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
+            f"{name} host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
         )
     return candidate
 
@@ -1094,6 +1158,27 @@ MAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)
 # Optional CSS/Playwright selector for the notes list's "load more" control,
 # tried before the built-in candidates (e.g. 'button[aria-label="Load more"]').
 LOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()
+
+# --- "Shared with me" -------------------------------------------------------
+# Also sync notes other people shared with you (Home > "Shared with me" at
+# docs.zoom.us/shared): meeting summaries from calls someone else hosted, and
+# My Notes they shared. Off by default. Shared summaries usually have no
+# downloadable transcript, so only the summary content is saved for those.
+INCLUDE_SHARED = _env_bool("ZOOM_INCLUDE_SHARED", False)
+_DEFAULT_SHARED_URL = "https://docs.zoom.us/shared"
+SHARED_URL = os.environ.get("ZOOM_SHARED_URL", _DEFAULT_SHARED_URL)
+
+# Which "Select file type" filters to walk on the Shared with me list, in order
+# (comma-separated, matched against the filter's option labels). Empty means
+# "All types" in one pass (includes plain docs, not just meeting notes).
+_DEFAULT_SHARED_TYPES = "Meeting summaries,My Notes"
+
+
+def shared_types() -> List[str]:
+    raw = os.environ.get("ZOOM_SHARED_TYPES")
+    if raw is None:
+        raw = _DEFAULT_SHARED_TYPES
+    return [t.strip() for t in raw.split(",") if t.strip()]
 
 # Timeouts (milliseconds).
 NAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)
@@ -1172,6 +1257,8 @@ def note_label(note_id: str, title: str = "") -> str:
 def validate_config() -> None:
     """Validate configuration early; raise ValueError on bad values."""
     validate_notes_url(NOTES_URL)
+    if INCLUDE_SHARED:
+        validate_notes_url(SHARED_URL, name="ZOOM_SHARED_URL")
     # Touch validated ints already parsed at import; re-check backoff.
     absent_backoff_hours()
     if not ALLOWED_HOSTS:
@@ -1221,6 +1308,11 @@ Workflow:
   3. Top-right \u22EE menu \u2192 "Copy page content" (the note summary)
   4. Top-right \u22EE menu \u2192 "Download transcript" (the raw transcript, when available)
   5. Save one .md file: summary on top, raw transcript appended at the bottom
+
+Optionally (ZOOM_INCLUDE_SHARED=1) the same capture runs over Home >
+"Shared with me" (docs.zoom.us/shared): that list is a virtualized table,
+filtered by file type, and each row opens as its own /doc/<id> page, so the
+list is reopened for every note.
 
 Selectors are centralized and role/text based where possible.
 """
@@ -1353,7 +1445,7 @@ OPENED_TITLE_DENYLIST = {
 }
 
 _ID_FROM_URL = re.compile(
-    r"/notes/([A-Za-z0-9_\\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\\-]{6,})"
+    r"/(?:notes|doc)/([A-Za-z0-9_\\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\\-]{6,})"
 )
 
 
@@ -1378,6 +1470,10 @@ class OpenMismatchError(RuntimeError):
     """Opened note title does not match the intended list row."""
 
 
+SOURCE_MY_NOTES = "mynotes"
+SOURCE_SHARED = "shared"
+
+
 @dataclass
 class NoteRef:
     index: int
@@ -1387,16 +1483,29 @@ class NoteRef:
     note_id: str = ""
     url: str = ""
     raw_text: str = ""
+    # "mynotes" (My Notes list) or "shared" (Home > Shared with me).
+    source: str = SOURCE_MY_NOTES
+    # Shared list only: the file-type filter the row was listed under ("" = all).
+    list_type: str = ""
+    # Shared list only: occurrence of this title+sharer counted from the oldest
+    # row, so recurring meetings with the same title get distinct, stable ids.
+    dup_rank: int = 0
+    # Meeting date read from the opened note (shared rows list no meeting date).
+    opened_date: str = ""
 
     def stable_id(self) -> str:
         """Stable dedup key: prefer real note id, else hash of metadata."""
         if self.note_id:
             return self.note_id
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
-        return "h_" + hashlib.sha1(seed).hexdigest()[:16]
+        return self.metadata_id()
 
     def metadata_id(self) -> str:
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
+        if self.source == SOURCE_SHARED:
+            seed = (
+                f"shared|{self.list_type}|{self.title}|{self.host}|{self.dup_rank}"
+            ).encode("utf-8")
+        else:
+            seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
         return "h_" + hashlib.sha1(seed).hexdigest()[:16]
 
 
@@ -1779,6 +1888,295 @@ def open_note(page: Page, note: NoteRef) -> None:
     _wait_opened(page, note)
     note.url = page.url
     note.note_id = _note_id_from_url(page.url)
+
+
+# --- "Shared with me" list (docs.zoom.us/shared) ---------------------------
+
+# Finds the scroll container of the virtualized table and collects every row
+# (rows outside the viewport are unmounted, so it scrolls and merges by
+# aria-rowindex). Columns are located by header text, with positional fallback.
+_JS_SHARED_ROWS = r"""
+async (maxSteps) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const lastLine = (s) => {
+    const ls = (s || '').split('\\n').map(x => x.trim()).filter(Boolean);
+    return ls.length ? ls[ls.length - 1] : '';
+  };
+  const headers = [...document.querySelectorAll('[role=columnheader]')]
+    .map(h => clean(h.innerText).toLowerCase());
+  const col = (name, fb) => {
+    const i = headers.findIndex(h => h === name || h.startsWith(name));
+    return i >= 0 ? i : fb;
+  };
+  const iName = col('name', 1), iBy = col('shared by', 2), iWhen = col('shared time', 3);
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  if (!first) return [];
+  let sc = first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  const seen = new Map();
+  const grab = () => {
+    for (const r of document.querySelectorAll('[role=row][aria-rowindex]')) {
+      const idx = Number(r.getAttribute('aria-rowindex'));
+      if (!Number.isFinite(idx) || seen.has(idx)) continue;
+      const cells = [...r.querySelectorAll('[role=cell]')];
+      seen.set(idx, {
+        index: idx,
+        title: clean(cells[iName] && cells[iName].innerText),
+        sharedBy: lastLine(cells[iBy] && cells[iBy].innerText),
+        sharedTime: clean(cells[iWhen] && cells[iWhen].innerText),
+      });
+    }
+  };
+  if (sc) { sc.scrollTop = 0; await sleep(300); }
+  grab();
+  let stall = 0;
+  for (let step = 0; sc && step < maxSteps && stall < 3; step++) {
+    const before = sc.scrollTop, n = seen.size;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(350);
+    grab();
+    stall = (sc.scrollTop === before && seen.size === n) ? stall + 1 : 0;
+  }
+  if (sc) sc.scrollTop = 0;
+  return [...seen.values()].sort((a, b) => a.index - b.index);
+}
+"""
+
+# Scrolls the virtualized table until the row with aria-rowindex == idx is
+# mounted, then centers it. Returns true when the row is on screen.
+_JS_SCROLL_TO_ROW = r"""
+async ([idx, maxSteps]) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const sel = \`[role=row][aria-rowindex="\${idx}"]\`;
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  let sc = first && first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  if (!sc) return !!document.querySelector(sel);
+  sc.scrollTop = 0;
+  await sleep(250);
+  for (let step = 0; step < maxSteps; step++) {
+    const r = document.querySelector(sel);
+    if (r) { r.scrollIntoView({block: 'center'}); await sleep(250); return true; }
+    const before = sc.scrollTop;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(250);
+    if (sc.scrollTop === before) break;
+  }
+  return !!document.querySelector(sel);
+}
+"""
+
+# "Monday Nov 30, 12:59 - 14:01" under the title of an opened meeting summary.
+_MEETING_WHEN_RE = re.compile(
+    r"\\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{1,2}"
+    r"(?:,?\\s*\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})?",
+    re.IGNORECASE,
+)
+
+
+def dismiss_dialogs(page: Page) -> int:
+    """Close pop-up dialogs (e.g. the Canvas welcome survey) via their Close button.
+
+    Only a button labelled "Close" inside a visible role=dialog is clicked, so no
+    survey answer or other choice is ever submitted. Returns how many were closed.
+    """
+    closed = 0
+    try:
+        dialogs = page.locator('[role="dialog"]')
+        count = min(dialogs.count(), 5)
+    except PWError:
+        return 0
+    for i in range(count):
+        try:
+            dlg = dialogs.nth(i)
+            if not dlg.is_visible():
+                continue
+            btn = dlg.locator('button[aria-label="Close" i]')
+            if btn.count() and btn.first.is_visible():
+                if _safe_click(btn.first, timeout_ms=3000) is None:
+                    closed += 1
+                    page.wait_for_timeout(300)
+        except PWError:
+            continue
+    return closed
+
+
+def _wait_for_shared_rows(page: Page, timeout_ms: int) -> bool:
+    try:
+        page.locator('[role="row"][aria-rowindex]').first.wait_for(
+            state="visible", timeout=timeout_ms
+        )
+        return True
+    except (PWTimeoutError, PWError):
+        return False
+
+
+def _select_shared_type(page: Page, list_type: str) -> None:
+    """Pick a 'Select file type' option; raises when the filter can't be applied."""
+    combo = page.get_by_role("combobox", name=re.compile(r"file\\s*type", re.I))
+    try:
+        combo.first.wait_for(state="visible", timeout=config.ACTION_TIMEOUT_MS)
+    except (PWTimeoutError, PWError) as exc:
+        raise RuntimeError("Shared with me: file type filter not found") from exc
+    try:
+        if _clean(combo.first.inner_text(timeout=2000)).lower() == list_type.lower():
+            return
+    except PWError:
+        pass
+
+    err = _safe_click(combo.first)
+    if err:
+        raise RuntimeError(f"Shared with me: could not open file type filter: {err}")
+    option = page.get_by_role("option", name=list_type, exact=True)
+    try:
+        option.first.wait_for(state="visible", timeout=5000)
+    except (PWTimeoutError, PWError) as exc:
+        _dismiss_menu(page)
+        raise RuntimeError(
+            f"Shared with me: no file type option named {list_type!r}"
+        ) from exc
+    err = _safe_click(option.first)
+    if err:
+        _dismiss_menu(page)
+        raise RuntimeError(f"Shared with me: could not pick {list_type!r}: {err}")
+    page.wait_for_timeout(1500)
+    try:
+        shown = _clean(combo.first.inner_text(timeout=2000))
+    except PWError:
+        shown = ""
+    if shown.lower() != list_type.lower():
+        _dismiss_menu(page)
+        raise RuntimeError(
+            f"Shared with me: file type filter shows {shown!r}, expected {list_type!r}"
+        )
+
+
+def open_shared_list(page: Page, list_type: str = "") -> bool:
+    """Load Home > Shared with me, filtered to list_type. True when rows show.
+
+    The filter resets on every page load, so it is re-applied each time.
+    """
+    page.goto(config.SHARED_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_for_shared_rows(page, config.ACTION_TIMEOUT_MS)
+    dismiss_dialogs(page)
+    if list_type:
+        _select_shared_type(page, list_type)
+    # An empty filtered list has no rows at all; that is not an error.
+    return _wait_for_shared_rows(page, 5000)
+
+
+def _shared_rows(page: Page) -> List[dict]:
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    rows = page.evaluate(_JS_SHARED_ROWS, steps) or []
+    return [r for r in rows if isinstance(r, dict) and _clean(r.get("title", ""))]
+
+
+def collect_shared_notes(page: Page, list_type: str = "") -> List[NoteRef]:
+    """Read every row of the (already open) Shared with me list as NoteRefs."""
+    rows = _shared_rows(page)[: config.MAX_LIST_ROWS]
+    notes: List[NoteRef] = []
+    for r in rows:
+        title = _clean(r.get("title", ""))
+        if _is_nav_title(title):
+            continue
+        notes.append(
+            NoteRef(
+                index=int(r.get("index", len(notes))),
+                title=title,
+                host=_strip_avatar_initials(r.get("sharedBy", "")),
+                raw_text=" | ".join(
+                    _clean(r.get(k, "")) for k in ("title", "sharedBy", "sharedTime")
+                ),
+                source=SOURCE_SHARED,
+                list_type=list_type,
+            )
+        )
+    # Newest rows are on top; rank duplicates from the bottom (oldest = 0) so a
+    # newly shared instance of a recurring meeting doesn't shift existing ids.
+    counts: dict = {}
+    for note in reversed(notes):
+        key = (note.title.lower(), note.host.lower())
+        note.dup_rank = counts.get(key, 0)
+        counts[key] = note.dup_rank + 1
+    return notes
+
+
+def _strip_avatar_initials(name: str) -> str:
+    """'AS Alec Schweikert' -> 'Alec Schweikert' (avatar initials prefix the name)."""
+    parts = _clean(name).split(" ")
+    if len(parts) >= 2 and parts[0].isupper() and 1 <= len(parts[0]) <= 3:
+        rest = [w for w in parts[1:] if w]
+        if "".join(w[0] for w in rest).upper().startswith(parts[0]):
+            return " ".join(rest)
+    return _clean(name)
+
+
+def _shared_row_matches(row: dict, note: NoteRef) -> bool:
+    return (
+        _normalize(row.get("title", "")) == _normalize(note.title)
+        and _normalize(_strip_avatar_initials(row.get("sharedBy", "")))
+        == _normalize(note.host)
+    )
+
+
+def _locate_shared_row(page: Page, note: NoteRef) -> int:
+    """Return the current aria-rowindex for note (the list may have shifted)."""
+    # Rows matching title + sharer, top-to-bottom (newest first).
+    same = [r for r in _shared_rows(page) if _shared_row_matches(r, note)]
+    # dup_rank counts from the bottom (oldest = 0).
+    pos = len(same) - 1 - note.dup_rank
+    if not same or pos < 0:
+        raise RuntimeError(f"Shared row for {note.title!r} is no longer listed")
+    return int(same[pos]["index"])
+
+
+def read_meeting_when(page: Page) -> str:
+    """Meeting day/time text shown under an opened note's title ('' if none)."""
+    try:
+        text = page.evaluate(
+            "() => (document.body && document.body.innerText || '').slice(0, 6000)"
+        )
+    except PWError:
+        return ""
+    m = _MEETING_WHEN_RE.search(text or "")
+    return _clean(m.group(0)) if m else ""
+
+
+def open_shared_note(page: Page, note: NoteRef) -> None:
+    """Open a Shared with me row (navigates to its /doc/<id> page) and verify it."""
+    if not open_shared_list(page, note.list_type):
+        raise RuntimeError("Shared with me list is empty or did not load")
+    idx = _locate_shared_row(page, note)
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
+        raise RuntimeError(f"Could not scroll to shared row for {note.title!r}")
+
+    row = page.locator(f'[role="row"][aria-rowindex="{idx}"]').first
+    link = row.get_by_role("link").first
+    target = link if link.count() else row
+    err = _safe_click(target)
+    if err:
+        raise RuntimeError(f"Could not open shared note {note.title!r}: {err}")
+    try:
+        page.wait_for_url(re.compile(r"/doc/"), timeout=config.NAV_TIMEOUT_MS)
+    except (PWTimeoutError, PWError) as exc:
+        raise RuntimeError(f"Shared note {note.title!r} did not open") from exc
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_opened(page, note)
+    note.url = page.url
+    note.note_id = _note_id_from_url(page.url)
+    note.opened_date = read_meeting_when(page)
 
 
 def _titles_compatible(want: str, shown: str) -> bool:
@@ -2657,11 +3055,28 @@ class IndexStore:
         rec["aliases"] = sorted(aliases)
         self.save()
 
-    def mark_scan(self, **fields: Any) -> None:
+    def mark_scan(self, *, scope: str = "", **fields: Any) -> None:
+        """Record scan progress. scope="" is the My Notes list (original layout);
+        other lists (e.g. "shared:Meeting summaries") keep their own state under
+        scan["sources"][scope] so one list's watermark never stops another's scan.
+        """
         scan = self._data.setdefault("scan", {})
         if not isinstance(scan, dict):
             scan = {}
             self._data["scan"] = scan
+        if scope:
+            sources = scan.setdefault("sources", {})
+            if not isinstance(sources, dict):
+                sources = {}
+                scan["sources"] = sources
+            target = sources.setdefault(scope, {})
+            if not isinstance(target, dict):
+                target = {}
+                sources[scope] = target
+            target.update(fields)
+            target["updated_at"] = _now_iso()
+            self.save()
+            return
         scan.update(fields)
         scan["updated_at"] = _now_iso()
         self.save()
@@ -2747,12 +3162,18 @@ class IndexStore:
             return []
         return sorted(set(orphans))
 
-    def get_scan(self) -> Dict[str, Any]:
+    def get_scan(self, scope: str = "") -> Dict[str, Any]:
         scan = self._data.get("scan") or {}
-        return scan if isinstance(scan, dict) else {}
+        if not isinstance(scan, dict):
+            return {}
+        if scope:
+            sources = scan.get("sources") or {}
+            sub = sources.get(scope) if isinstance(sources, dict) else None
+            return sub if isinstance(sub, dict) else {}
+        return scan
 
-    def watermark_ids(self) -> List[str]:
-        scan = self.get_scan()
+    def watermark_ids(self, scope: str = "") -> List[str]:
+        scan = self.get_scan(scope)
         ids = scan.get("watermark_ids") or []
         return [str(x) for x in ids] if isinstance(ids, list) else []
 
@@ -2934,6 +3355,7 @@ function buildEnv(settings, vaultPath, extra) {
     ZOOM_TRANSCRIPTS_DIR: transcripts,
     ZOOM_HEADLESS: settings.headless ? "1" : "0",
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
+    ZOOM_INCLUDE_SHARED: settings.includeShared ? "1" : "0",
     PYTHONUNBUFFERED: "1"
   };
   if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
@@ -3141,6 +3563,7 @@ function emptySettings() {
     autoSyncMinutes: 0,
     headless: true,
     logTitles: false,
+    includeShared: false,
     taskName: "ZoomNotesSync",
     lastSyncAt: "",
     lastExitCode: null,
@@ -3319,6 +3742,7 @@ function writeLocalEnvFiles(settings, vaultPath) {
 export ZOOM_TRANSCRIPTS_DIR=${shellQuotePosix(out)}
 export ZOOM_HEADLESS=\${ZOOM_HEADLESS:-1}
 export ZOOM_LOG_TITLES=\${ZOOM_LOG_TITLES:-0}
+export ZOOM_INCLUDE_SHARED=${settings.includeShared ? "1" : "0"}
 export ZOOM_BROWSER_CHANNEL=\${ZOOM_BROWSER_CHANNEL:-${channel}}
 export PYTHONUNBUFFERED=1
 `;
@@ -3326,6 +3750,7 @@ export PYTHONUNBUFFERED=1
 $env:ZOOM_TRANSCRIPTS_DIR = ${shellQuotePowerShell(out)}
 if (-not $env:ZOOM_HEADLESS) { $env:ZOOM_HEADLESS = '1' }
 if (-not $env:ZOOM_LOG_TITLES) { $env:ZOOM_LOG_TITLES = '0' }
+$env:ZOOM_INCLUDE_SHARED = '${settings.includeShared ? "1" : "0"}'
 if (-not $env:ZOOM_BROWSER_CHANNEL) { $env:ZOOM_BROWSER_CHANNEL = '${channel}' }
 $env:PYTHONUNBUFFERED = '1'
 `;
@@ -3888,6 +4313,7 @@ var DEFAULT_SETTINGS = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  includeShared: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,
@@ -3978,6 +4404,22 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     await this.saveData(this.settings);
     this.rescheduleAutoSync();
     this.refreshStatusBar();
+  }
+  /**
+   * Rewrite the background job's env scripts after a setting it reads changes,
+   * so the scheduled sync matches "Sync now". Only when deploy already wrote them.
+   */
+  refreshScheduledEnv() {
+    try {
+      const root = resolveSyncRoot(this.settings);
+      if (!root || !looksLikeSyncRoot(root)) return;
+      const envSh = path7.join(root, "local-env.sh");
+      const envPs1 = path7.join(root, "local-env.ps1");
+      if (!isFile(envSh) && !isFile(envPs1)) return;
+      writeLocalEnvFiles(this.settings, this.vaultPath());
+    } catch (e) {
+      console.warn("Zoom MyNotes Sync: could not update background job settings", e);
+    }
   }
   vaultPath() {
     const adapter = this.app.vault.adapter;
@@ -4128,6 +4570,7 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     }
   }
 };
+var SHARED_DESC = "Also sync Zoom's Home > Shared with me list: meeting summaries and My Notes other people shared with you. Summaries shared by a host usually have no transcript, so only the summary is saved for those.";
 var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -4186,6 +4629,15 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
             control: {
               type: "toggle",
               key: "logTitles"
+            }
+          },
+          {
+            name: "Include notes shared with me",
+            desc: SHARED_DESC,
+            aliases: ["shared with me", "meeting summaries"],
+            control: {
+              type: "toggle",
+              key: "includeShared"
             }
           },
           {
@@ -4284,6 +4736,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
       case "logTitles":
         this.plugin.settings[k] = Boolean(value);
         break;
+      case "includeShared":
+        this.plugin.settings.includeShared = Boolean(value);
+        await this.plugin.saveSettings();
+        this.plugin.refreshScheduledEnv();
+        return;
       case "autoSyncMinutes": {
         const n = typeof value === "number" ? value : parseInt(String(value), 10);
         this.plugin.settings.autoSyncMinutes = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -4336,6 +4793,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Log meeting titles").setDesc("Include titles in sync logs (off by default for privacy).").addToggle(
       (t) => t.setValue(this.plugin.settings.logTitles).onChange(async (v) => {
         await this.setControlValue("logTitles", v);
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Include notes shared with me").setDesc(SHARED_DESC).addToggle(
+      (t) => t.setValue(this.plugin.settings.includeShared).onChange(async (v) => {
+        await this.setControlValue("includeShared", v);
       })
     );
     new import_obsidian.Setting(containerEl).setName("Auto-sync while Obsidian is open").setDesc(

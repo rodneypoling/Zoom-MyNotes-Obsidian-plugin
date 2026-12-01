@@ -331,11 +331,28 @@ class IndexStore:
         rec["aliases"] = sorted(aliases)
         self.save()
 
-    def mark_scan(self, **fields: Any) -> None:
+    def mark_scan(self, *, scope: str = "", **fields: Any) -> None:
+        """Record scan progress. scope="" is the My Notes list (original layout);
+        other lists (e.g. "shared:Meeting summaries") keep their own state under
+        scan["sources"][scope] so one list's watermark never stops another's scan.
+        """
         scan = self._data.setdefault("scan", {})
         if not isinstance(scan, dict):
             scan = {}
             self._data["scan"] = scan
+        if scope:
+            sources = scan.setdefault("sources", {})
+            if not isinstance(sources, dict):
+                sources = {}
+                scan["sources"] = sources
+            target = sources.setdefault(scope, {})
+            if not isinstance(target, dict):
+                target = {}
+                sources[scope] = target
+            target.update(fields)
+            target["updated_at"] = _now_iso()
+            self.save()
+            return
         scan.update(fields)
         scan["updated_at"] = _now_iso()
         self.save()
@@ -421,12 +438,18 @@ class IndexStore:
             return []
         return sorted(set(orphans))
 
-    def get_scan(self) -> Dict[str, Any]:
+    def get_scan(self, scope: str = "") -> Dict[str, Any]:
         scan = self._data.get("scan") or {}
-        return scan if isinstance(scan, dict) else {}
+        if not isinstance(scan, dict):
+            return {}
+        if scope:
+            sources = scan.get("sources") or {}
+            sub = sources.get(scope) if isinstance(sources, dict) else None
+            return sub if isinstance(sub, dict) else {}
+        return scan
 
-    def watermark_ids(self) -> List[str]:
-        scan = self.get_scan()
+    def watermark_ids(self, scope: str = "") -> List[str]:
+        scan = self.get_scan(scope)
         ids = scan.get("watermark_ids") or []
         return [str(x) for x in ids] if isinstance(ids, list) else []
 

@@ -33,6 +33,7 @@ import {
   runSync,
   type RunResult,
 } from "./runner";
+import { writeLocalEnvFiles } from "./schedule";
 import { DEFAULT_SETTINGS, type ZoomSyncSettings } from "./settings";
 
 export default class ZoomMyNotesSyncPlugin extends Plugin {
@@ -123,6 +124,23 @@ export default class ZoomMyNotesSyncPlugin extends Plugin {
     await this.saveData(this.settings);
     this.rescheduleAutoSync();
     this.refreshStatusBar();
+  }
+
+  /**
+   * Rewrite the background job's env scripts after a setting it reads changes,
+   * so the scheduled sync matches "Sync now". Only when deploy already wrote them.
+   */
+  refreshScheduledEnv(): void {
+    try {
+      const root = resolveSyncRoot(this.settings);
+      if (!root || !looksLikeSyncRoot(root)) return;
+      const envSh = path.join(root, "local-env.sh");
+      const envPs1 = path.join(root, "local-env.ps1");
+      if (!isFile(envSh) && !isFile(envPs1)) return;
+      writeLocalEnvFiles(this.settings, this.vaultPath());
+    } catch (e) {
+      console.warn("Zoom MyNotes Sync: could not update background job settings", e);
+    }
   }
 
   vaultPath(): string {
@@ -297,6 +315,11 @@ export default class ZoomMyNotesSyncPlugin extends Plugin {
 
 type SettingKey = keyof ZoomSyncSettings;
 
+const SHARED_DESC =
+  "Also sync Zoom's Home > Shared with me list: meeting summaries and My Notes " +
+  "other people shared with you. Summaries shared by a host usually have no " +
+  "transcript, so only the summary is saved for those.";
+
 class ZoomSyncSettingTab extends PluginSettingTab {
   plugin: ZoomMyNotesSyncPlugin;
 
@@ -362,6 +385,15 @@ class ZoomSyncSettingTab extends PluginSettingTab {
             control: {
               type: "toggle",
               key: "logTitles",
+            },
+          },
+          {
+            name: "Include notes shared with me",
+            desc: SHARED_DESC,
+            aliases: ["shared with me", "meeting summaries"],
+            control: {
+              type: "toggle",
+              key: "includeShared",
             },
           },
           {
@@ -462,6 +494,11 @@ class ZoomSyncSettingTab extends PluginSettingTab {
       case "logTitles":
         this.plugin.settings[k] = Boolean(value);
         break;
+      case "includeShared":
+        this.plugin.settings.includeShared = Boolean(value);
+        await this.plugin.saveSettings();
+        this.plugin.refreshScheduledEnv();
+        return;
       case "autoSyncMinutes": {
         const n =
           typeof value === "number" ? value : parseInt(String(value), 10);
@@ -549,6 +586,15 @@ class ZoomSyncSettingTab extends PluginSettingTab {
       .addToggle((t) =>
         t.setValue(this.plugin.settings.logTitles).onChange(async (v) => {
           await this.setControlValue("logTitles", v);
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Include notes shared with me")
+      .setDesc(SHARED_DESC)
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.includeShared).onChange(async (v) => {
+          await this.setControlValue("includeShared", v);
         })
       );
 
