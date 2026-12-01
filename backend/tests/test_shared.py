@@ -158,6 +158,17 @@ def check_browser(url: str) -> None:
         print("  shared My Notes ok (summary + transcript)")
 
         check_process(page)
+
+        # The survey can pop up at any point while the list is in use.
+        for delay in (2800, 3500, 4500, 6000):
+            config.SHARED_URL = f"{url}?welcomeDelay={delay}"
+            assert zoom_notes.open_shared_list(page, "Meeting summaries"), delay
+            note = zoom_notes.collect_shared_notes(page, "Meeting summaries")[5]
+            zoom_notes.open_shared_note(page, note)
+            assert note.note_id.startswith("docid"), (delay, note.note_id)
+            assert page.evaluate("window.decoyClicks") == 0, "clicked a survey answer"
+        config.SHARED_URL = url
+        print("  late survey pop-up handled")
     finally:
         session.stop()
 

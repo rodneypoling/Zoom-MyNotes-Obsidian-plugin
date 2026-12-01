@@ -13,7 +13,8 @@
   [role=cell], [role=columnheader] { width:200px; overflow:hidden }
   [role=listbox] { display:none; position:absolute; top:40px; left:600px; background:#eee; z-index:5 }
   [role=option] { padding:6px 12px; cursor:pointer }
-  [role=dialog] { position:fixed; inset:60px; background:#ddd; padding:20px }
+  #overlay { position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:10 }
+  [role=dialog] { position:fixed; inset:60px; background:#ddd; padding:20px; z-index:11 }
   #doc { padding:16px; position:relative }
   [role=menu] { position:absolute; top:40px; right:8px; background:#eee; display:none }
   [role=menuitem] { display:block; padding:6px 12px; cursor:pointer }
@@ -42,11 +43,15 @@
   <div id="meta"></div>
   <p id="body"></p>
 </div>
-<div role="dialog" id="welcome">
-  Hello. Tell us more about yourself.
-  <button id="decoy">Next</button>
-  <button aria-label="Close" id="close">x</button>
-</div>
+<template id="welcome-tpl">
+  <div id="overlay"></div>
+  <div role="dialog" aria-modal="true" id="welcome">
+    Hello. Tell us more about yourself.
+    <button id="decoy">Next</button>
+    <!-- Like Zoom: the "Close" label is on the aria-hidden icon, not the button. -->
+    <button type="button" id="close"><svg aria-label="Close" aria-hidden="true" width="16" height="16"><path d="M0 0L16 16"/></svg></button>
+  </div>
+</template>
 <script>
 window.decoyClicks = 0;
 const ROW_H = 52;
@@ -105,8 +110,18 @@ const types = document.getElementById("types");
 });
 combo.onclick = () => { types.style.display = "block"; };
 
-document.getElementById("close").onclick = () => document.getElementById("welcome").remove();
-document.getElementById("decoy").onclick = () => { window.decoyClicks++; };
+// Like Zoom, the welcome survey pops up a moment after the list renders, as a
+// modal that blocks clicks underneath; Escape or its X closes it.
+function closeWelcome() {
+  ["welcome", "overlay"].forEach(id => { const el = document.getElementById(id); if (el) el.remove(); });
+}
+setTimeout(() => {
+  if (location.pathname.indexOf("/doc/") >= 0) return;
+  document.body.appendChild(document.getElementById("welcome-tpl").content.cloneNode(true));
+  document.getElementById("close").onclick = closeWelcome;
+  document.getElementById("decoy").onclick = () => { window.decoyClicks++; };
+}, Number(new URLSearchParams(location.search).get("welcomeDelay") || 1500));
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeWelcome(); });
 
 let current = null;
 function openDoc(n) {

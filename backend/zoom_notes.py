@@ -680,28 +680,49 @@ _MEETING_WHEN_RE = re.compile(
 )
 
 
-def dismiss_dialogs(page: Page) -> int:
-    """Close pop-up dialogs (e.g. the Canvas welcome survey) via their Close button.
+# The survey's X: Zoom puts the "Close" label on the aria-hidden icon inside the
+# button, so match either form.
+_DIALOG_CLOSE = (
+    'button[aria-label="Close" i], '
+    'button:has(svg[aria-label="Close" i]), '
+    'button[title="Close" i]'
+)
 
-    Only a button labelled "Close" inside a visible role=dialog is clicked, so no
-    survey answer or other choice is ever submitted. Returns how many were closed.
-    """
-    closed = 0
+
+def _visible_dialogs(page: Page) -> List[Locator]:
+    found: List[Locator] = []
     try:
         dialogs = page.locator('[role="dialog"]')
         count = min(dialogs.count(), 5)
     except PWError:
-        return 0
+        return found
     for i in range(count):
         try:
-            dlg = dialogs.nth(i)
-            if not dlg.is_visible():
-                continue
-            btn = dlg.locator('button[aria-label="Close" i]')
+            if dialogs.nth(i).is_visible():
+                found.append(dialogs.nth(i))
+        except PWError:
+            continue
+    return found
+
+
+def dismiss_dialogs(page: Page) -> int:
+    """Close pop-up dialogs (e.g. the Canvas welcome survey).
+
+    Only the dialog's X (Close) button or the Escape key is used, so no survey
+    answer or other choice is ever submitted. Returns how many were closed.
+    """
+    closed = 0
+    for dlg in _visible_dialogs(page):
+        try:
+            btn = dlg.locator(_DIALOG_CLOSE)
             if btn.count() and btn.first.is_visible():
-                if _safe_click(btn.first, timeout_ms=3000) is None:
-                    closed += 1
-                    page.wait_for_timeout(300)
+                _safe_click(btn.first, timeout_ms=3000)
+            page.wait_for_timeout(300)
+            if dlg.is_visible():
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(400)
+            if not dlg.is_visible():
+                closed += 1
         except PWError:
             continue
     return closed
@@ -717,44 +738,56 @@ def _wait_for_shared_rows(page: Page, timeout_ms: int) -> bool:
         return False
 
 
-def _select_shared_type(page: Page, list_type: str) -> None:
-    """Pick a 'Select file type' option; raises when the filter can't be applied."""
-    combo = page.get_by_role("combobox", name=re.compile(r"file\s*type", re.I))
+def _shared_filter_label(combo: Locator) -> str:
     try:
-        combo.first.wait_for(state="visible", timeout=config.ACTION_TIMEOUT_MS)
+        return _clean(combo.inner_text(timeout=2000))
+    except PWError:
+        return ""
+
+
+def _select_shared_type(page: Page, list_type: str, attempts: int = 4) -> None:
+    """Pick a 'Select file type' option; raises when the filter can't be applied.
+
+    The welcome survey can pop up a moment after the list renders and swallow
+    clicks, so each attempt closes dialogs first and verifies the result.
+    """
+    combo = page.get_by_role("combobox", name=re.compile(r"file\s*type", re.I)).first
+    try:
+        combo.wait_for(state="visible", timeout=config.ACTION_TIMEOUT_MS)
     except (PWTimeoutError, PWError) as exc:
         raise RuntimeError("Shared with me: file type filter not found") from exc
-    try:
-        if _clean(combo.first.inner_text(timeout=2000)).lower() == list_type.lower():
-            return
-    except PWError:
-        pass
 
-    err = _safe_click(combo.first)
-    if err:
-        raise RuntimeError(f"Shared with me: could not open file type filter: {err}")
-    option = page.get_by_role("option", name=list_type, exact=True)
-    try:
-        option.first.wait_for(state="visible", timeout=5000)
-    except (PWTimeoutError, PWError) as exc:
+    want = list_type.lower()
+    option = page.get_by_role("option", name=list_type, exact=True).first
+    problem = ""
+    for _ in range(attempts):
+        dismiss_dialogs(page)
+        if _shared_filter_label(combo).lower() == want:
+            return
+        err = _safe_click(combo)
+        if err:
+            problem = f"could not open file type filter: {err}"
+            _dismiss_menu(page)
+            continue
+        try:
+            option.wait_for(state="visible", timeout=4000)
+        except (PWTimeoutError, PWError):
+            problem = f"no file type option named {list_type!r}"
+            _dismiss_menu(page)  # closes the dropdown or a dialog that blocked it
+            page.wait_for_timeout(800)
+            continue
+        err = _safe_click(option)
+        if err:
+            problem = f"could not pick {list_type!r}: {err}"
+            _dismiss_menu(page)
+            continue
+        page.wait_for_timeout(1500)
+        shown = _shared_filter_label(combo)
+        if shown.lower() == want:
+            return
+        problem = f"file type filter shows {shown!r}, expected {list_type!r}"
         _dismiss_menu(page)
-        raise RuntimeError(
-            f"Shared with me: no file type option named {list_type!r}"
-        ) from exc
-    err = _safe_click(option.first)
-    if err:
-        _dismiss_menu(page)
-        raise RuntimeError(f"Shared with me: could not pick {list_type!r}: {err}")
-    page.wait_for_timeout(1500)
-    try:
-        shown = _clean(combo.first.inner_text(timeout=2000))
-    except PWError:
-        shown = ""
-    if shown.lower() != list_type.lower():
-        _dismiss_menu(page)
-        raise RuntimeError(
-            f"Shared with me: file type filter shows {shown!r}, expected {list_type!r}"
-        )
+    raise RuntimeError(f"Shared with me: {problem}")
 
 
 def open_shared_list(page: Page, list_type: str = "") -> bool:
@@ -861,14 +894,28 @@ def open_shared_note(page: Page, note: NoteRef) -> None:
 
     row = page.locator(f'[role="row"][aria-rowindex="{idx}"]').first
     link = row.get_by_role("link").first
-    target = link if link.count() else row
-    err = _safe_click(target)
-    if err:
-        raise RuntimeError(f"Could not open shared note {note.title!r}: {err}")
-    try:
-        page.wait_for_url(re.compile(r"/doc/"), timeout=config.NAV_TIMEOUT_MS)
-    except (PWTimeoutError, PWError) as exc:
-        raise RuntimeError(f"Shared note {note.title!r} did not open") from exc
+    opened = False
+    problem = "did not open"
+    for attempt in range(3):
+        # A late pop-up (welcome survey) can swallow the click; close and retry.
+        dismiss_dialogs(page)
+        target = link if link.count() else row
+        err = _safe_click(target)
+        if err:
+            problem = f"click failed: {err}"
+        try:
+            page.wait_for_url(
+                re.compile(r"/doc/"),
+                timeout=8000 if attempt < 2 else config.NAV_TIMEOUT_MS,
+            )
+            opened = True
+            break
+        except (PWTimeoutError, PWError):
+            _dismiss_menu(page)
+            if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
+                problem = "row scrolled out of reach"
+    if not opened:
+        raise RuntimeError(f"Shared note {note.title!r} {problem}")
     page.wait_for_timeout(2500)
     dismiss_dialogs(page)
     _wait_opened(page, note)
