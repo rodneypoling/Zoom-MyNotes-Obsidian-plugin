@@ -72,6 +72,13 @@ def check_format_transcript() -> None:
     assert fmt(vtt) == "**Dhaval Shah** (00:00:01): Hello.\n\n(00:00:05): no speaker here", fmt(vtt)
     viewer = "AS\nAlec Schweikert\n11:53:53\nI've been nice.\nAlso this.\nRP\nrodney\n11:54:02\nYou have.\n"
     assert fmt(viewer) == "**Alec Schweikert** (11:53:53): I've been nice. Also this.\n\n**rodney** (11:54:02): You have.", fmt(viewer)
+    copied = "Alec Schweikert 11:53:53\nI've been nice.\nAlso this.\nrodney 11:54:02\nYou have.\n"
+    assert fmt(copied) == fmt(viewer), fmt(copied)
+    shift = zoom_notes._to_local_times
+    owner = "08:53:53 --> 08:53:58\nA: hi at 08:53:53\n\n23:59:59.500 --> 00:00:01\nB: late\n"
+    assert shift(owner, copied) == "11:53:53 --> 11:53:58\nA: hi at 08:53:53\n\n02:59:59.500 --> 03:00:01\nB: late\n", shift(owner, copied)
+    assert shift(owner, "Alec 08:54:20") == owner  # under 15 min apart: same zone
+    assert shift(owner, "") == owner
     assert fmt("just some text") == ""
     body = zoom_notes._compose_markdown("## Note", "just some text")
     assert body.endswith("## Transcript\n\n```text\njust some text\n```"), body

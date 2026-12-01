@@ -257,7 +257,13 @@ class IndexStore:
             alias_set.update(a for a in aliases if a and a != key)
         if existing_key and note_id != existing_key:
             alias_set.add(note_id)
-        # If we previously knew this under another hash only, keep it.
+        if status == STATUS_DOWNLOADED:
+            # A note that failed under one id (e.g. its h_ metadata id) and now
+            # succeeds under another must not keep a stale record that re-queues it.
+            for alias in list(alias_set):
+                stale = self.transcripts.pop(alias, None) if alias != key else None
+                if stale:
+                    alias_set.update(a for a in stale.get("aliases") or [] if a and a != key)
 
         attempts = int(prev.get("attempts") or 0)
         if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):

@@ -125,6 +125,16 @@ def check_index_scopes() -> None:
     print("  index scopes ok")
 
 
+def check_alias_merge() -> None:
+    idx = IndexStore.load(TMP / "alias-index.json")
+    idx.add("h_meta", title="Breakout", status="retryable", last_error="did not open")
+    idx.add("docABC", title="Breakout", status="downloaded", file="x.md", aliases=["h_meta"])
+    assert "h_meta" not in idx.transcripts, "stale h_ record kept"
+    assert idx.resolve_id("h_meta") == "docABC"
+    assert not idx.should_process("h_meta") and not idx.should_process("docABC")
+    print("  alias merge ok")
+
+
 def check_sync_date() -> None:
     import datetime as dt
     import sync
@@ -247,6 +257,7 @@ def main() -> int:
     check_config()
     check_ids()
     check_index_scopes()
+    check_alias_merge()
     check_sync_date()
     check_relocate()
     srv, url = _serve()

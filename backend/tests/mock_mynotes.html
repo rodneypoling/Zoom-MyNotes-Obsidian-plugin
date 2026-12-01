@@ -2,7 +2,8 @@
 <!-- Stand-in for the mynotes.zoom.us viewer a shared "My Notes" note opens in
      (as a pop-up): Notes / Transcript tabs, "Copy summary" + a "Download" menu
      (PDF / Word / Markdown) on Notes, "Copy transcript" + a direct "Download"
-     on Transcript. Query: ?id=<note id>&t=<title> -->
+     on Transcript. Like the live page, the Download is in the owner's time zone
+     (3 hours behind) and Copy transcript in the viewer's. Query: ?id=<note id>&t=<title> -->
 <html><head><meta charset="utf-8"><title>My Notes viewer</title>
 <style>
   body { font-family:sans-serif; margin:16px }
@@ -14,7 +15,7 @@
 <h1 id="title"></h1>
 <div>Created time</div><div>Tuesday Aug 11, 11:53</div>
 <div>Owner</div><div>AS</div><div>Alec Schweikert</div>
-<button id="tab-notes">Notes</button> <button id="tab-tx">Transcript</button>
+<div role="tablist"><button role="tab" id="tab-notes">Notes</button> <button role="tab" id="tab-tx">Transcript</button></div>
 <section id="notes">
   <button id="copysum">Copy summary</button>
   <button id="dlmenu" aria-haspopup="true">Download</button>
@@ -54,7 +55,8 @@ document.getElementById("md").onclick = () => {
 };
 document.getElementById("copysum").onclick = () => navigator.clipboard.writeText("Key Outcomes\nViewer summary for " + title + ".");
 document.getElementById("dltx").onclick = () => dl("transcript.txt",
-  "11:53:53 --> 11:53:58\nAlec Schweikert: first viewer line for " + title + "\n\n11:54:02 --> 11:54:04\nrodney: reply.\n");
-document.getElementById("copytx").onclick = () => navigator.clipboard.writeText(document.getElementById("txbody").innerText);
+  "08:53:53 --> 08:53:58\nAlec Schweikert: first viewer line for " + title + "\n\n08:54:02 --> 08:54:04\nrodney: reply.\n");
+document.getElementById("copytx").onclick = () => navigator.clipboard.writeText(
+  "Alec Schweikert 11:53:53\nfirst viewer line for " + title + "\nrodney 11:54:02\nreply.");
 </script>
 </body></html>

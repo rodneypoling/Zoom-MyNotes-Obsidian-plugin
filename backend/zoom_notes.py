@@ -1477,6 +1477,36 @@ _SPEAKER = re.compile(r"^([^:\n]{1,80}?):\s+(.*)$", re.S)
 
 
 _CLOCK_ONLY = re.compile(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$")
+_CLOCK = re.compile(r"\b(\d{1,2}):(\d{2}):(\d{2})\b")
+_COPY_HEADER = re.compile(r"^(\S.{0,79}?)\s+(\d{1,2}:\d{2}:\d{2})$")
+
+
+def _to_local_times(raw: str, local_text: str) -> str:
+    """Shift a downloaded transcript's cue times to the viewer's local times.
+
+    The viewer's Download is in the note owner's time zone with no marker, while
+    the on-screen transcript (local_text) is in ours. The offset between the
+    first cue and the first on-screen time is rounded to 15 minutes, as zones are.
+    """
+    lines = raw.split("\n")
+    first = next((m for m in map(_CUE_TIME.match, lines) if m), None)
+    local = _CLOCK.search(local_text or "")
+    if not first or not local or first.group(1).count(":") != 2:
+        return raw
+
+    def secs(h: str, m: str, s: str) -> int:
+        return int(h) * 3600 + int(m) * 60 + int(s)
+
+    delta = secs(*local.groups()) - secs(*first.group(1).split(":"))
+    delta = round(delta / 900) * 900 % 86400
+    if not delta:
+        return raw
+
+    def shift(m: re.Match) -> str:
+        t = (secs(*m.groups()) + delta) % 86400
+        return f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"
+
+    return "\n".join(_CLOCK.sub(shift, ln) if _CUE_TIME.match(ln) else ln for ln in lines)
 _INITIALS = re.compile(r"^[A-Z]{1,3}$")
 
 
@@ -1488,7 +1518,11 @@ def _format_viewer_transcript(text: str) -> str:
         11:53:53
         I've been pretty nice to you this trip.
     """
-    lines = [ln.strip() for ln in text.split("\n")]
+    lines: List[str] = []
+    for ln in (x.strip() for x in text.split("\n")):
+        m = _COPY_HEADER.match(ln)
+        # Copy transcript puts "Name 11:53:53" on one line; the page shows two.
+        lines.extend([m.group(1), m.group(2)] if m else [ln])
     starts = [
         i for i, ln in enumerate(lines)
         if _CLOCK_ONLY.match(ln) and i > 0 and lines[i - 1] and not _CLOCK_ONLY.match(lines[i - 1])
@@ -1717,11 +1751,22 @@ def _is_notes_viewer(page: Page) -> bool:
     )
 
 
-def _viewer_tab(page: Page, name: str) -> None:
-    btn = _visible_button(page, name)
-    if btn is not None:
-        _safe_click(btn, timeout_ms=4000)
-        page.wait_for_timeout(1200)
+def _viewer_tab(page: Page, name: str) -> str:
+    """Switch the viewer to a tab; returns an error string, "" on success."""
+    # The live viewer's Notes / Transcript switches are role="tab", not buttons.
+    btn = None
+    try:
+        tabs = page.get_by_role("tab", name=name, exact=True)
+        if tabs.count() and tabs.first.is_visible():
+            btn = tabs.first
+    except PWError:
+        pass
+    btn = btn or _visible_button(page, name)
+    if btn is None:
+        return f"{name} tab not found"
+    err = _safe_click(btn, timeout_ms=4000)
+    page.wait_for_timeout(1200)
+    return f"{name} tab click failed: {err}" if err else ""
 
 
 def _download_text(page: Page, trigger: Locator, label: str) -> tuple[str, str]:
@@ -1780,15 +1825,34 @@ def _capture_viewer(page: Page) -> tuple[str, str, str]:
             _log.warning("Markdown download failed (%s); using Copy summary.", detail)
         note = _copy_button_text(page, "Copy summary").strip()
 
-    _viewer_tab(page, "Transcript")
+    tab_err = _viewer_tab(page, "Transcript")
     transcript = ""
+    t_err = ""
     dl_btn = _visible_button(page, "Download", popup=False)
     if dl_btn is not None:
         transcript, t_err = _download_text(page, dl_btn, "transcript")
         if t_err:
             detail = t_err
-    if not transcript.strip():
-        transcript = _copy_button_text(page, "Copy transcript")
+    else:
+        t_err = "transcript Download button not found"
+    copied = _copy_button_text(page, "Copy transcript")
+    if transcript.strip():
+        if copied.strip():
+            transcript = _to_local_times(transcript, copied)
+        else:
+            _log.info("Copy transcript was empty; transcript times stay in the owner's time zone.")
+    else:
+        transcript = copied
+        if not transcript.strip():
+            copy_err = (
+                "Copy transcript button not found"
+                if _visible_button(page, "Copy transcript") is None
+                else "Copy transcript left the clipboard empty"
+            )
+            _log.warning(
+                "Viewer transcript not captured: %s",
+                "; ".join(e for e in (tab_err, t_err, copy_err) if e),
+            )
     _viewer_tab(page, "Notes")
     return note, transcript, detail
 
