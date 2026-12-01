@@ -13,7 +13,12 @@
   [role=listitem] { height:40px }
 </style></head>
 <body>
-<div id="side"><div>My Notes</div><div role="list" id="list"></div></div>
+<div id="side"><button id="sidemore">More</button><div>My Notes</div><div role="list" id="list"></div></div>
+<!-- Like Zoom: hovering the sidebar's More button opens a tooltip to the right
+     that sits over the notes list and swallows clicks on rows under it. -->
+<div id="tip" data-state="open" hidden
+     style="position:fixed; left:20px; top:30px; width:330px; height:220px; background:#222; color:#fff; z-index:9">
+  My Notes, meetings, shared folders and automated workflows</div>
 <div id="main" hidden>
   <h1 id="title"></h1>
   <button id="kebab" aria-label="More" aria-haspopup="menu">⋮</button>
@@ -84,5 +89,10 @@ document.getElementById("md").onclick = () => {
   menu.style.display = "none"; sub.style.display = "none";
 };
 document.addEventListener("keydown", e => { if (e.key === "Escape") sub.style.display = "none"; });
+const tip = document.getElementById("tip");
+const sidemore = document.getElementById("sidemore");
+sidemore.onmouseenter = () => { tip.hidden = false; };
+sidemore.onmouseleave = (e) => { if (e.relatedTarget !== tip) tip.hidden = true; };
+tip.onmouseleave = (e) => { if (e.relatedTarget !== sidemore) tip.hidden = true; };
 </script>
 </body></html>

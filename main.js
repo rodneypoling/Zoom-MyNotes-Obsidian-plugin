@@ -1911,6 +1911,50 @@ def _normalize(s: str) -> str:
     return re.sub(r"\\s+", " ", (s or "")).strip().lower()
 
 
+def _park_mouse(page: Page) -> None:
+    """Move the pointer off the sidebar so its hover tooltips close.
+
+    After an earlier click the pointer can rest on a sidebar button (e.g.
+    "More"), whose tooltip opens to the right over the notes list and swallows
+    clicks on list rows.
+    """
+    try:
+        vp = page.viewport_size or {"width": 1400, "height": 900}
+        page.mouse.move(vp["width"] - 5, vp["height"] - 5)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+    except PWError:
+        pass
+
+
+def click_past_overlays(page: Page, target: Locator) -> Optional[str]:
+    """Click target even if a tooltip, coach mark or late pop-up covers it.
+
+    Clears hover tooltips and dialogs first; if the real click is still
+    intercepted, sends the click event to the element itself. Returns None on
+    success or an error string.
+    """
+    _park_mouse(page)
+    dismiss_dialogs(page)
+    try:
+        target.click(timeout=min(config.ACTION_TIMEOUT_MS, 8000))
+        return None
+    except PWError:
+        pass
+    _park_mouse(page)
+    dismiss_dialogs(page)
+    try:
+        target.click(timeout=4000)
+        return None
+    except PWError:
+        pass
+    try:
+        target.dispatch_event("click")
+        return None
+    except PWError as exc:
+        return str(exc)[:240]
+
+
 def open_note(page: Page, note: NoteRef) -> None:
     """Click the note row matching metadata and verify the note view loaded."""
     items = _all_visible(page, SELECTORS["note_items"])
@@ -1936,7 +1980,9 @@ def open_note(page: Page, note: NoteRef) -> None:
     if target is None:
         raise RuntimeError(f"Could not locate note row for {note.title!r}")
 
-    target.click(timeout=config.ACTION_TIMEOUT_MS)
+    err = click_past_overlays(page, target)
+    if err:
+        raise RuntimeError(f"Could not open note {note.title!r}: {err}")
     # Client-side view swap; wait for note body/title (not just shell chrome).
     page.wait_for_timeout(2500)
     _wait_opened(page, note)
@@ -2291,9 +2337,8 @@ def open_shared_note(page: Page, note: NoteRef) -> None:
     try:
         for attempt in range(3):
             # A late pop-up (welcome survey) can swallow the click; close and retry.
-            dismiss_dialogs(page)
             target = link if link.count() else row
-            err = _safe_click(target)
+            err = click_past_overlays(page, target)
             if err:
                 problem = f"click failed: {err}"
             wait_s = 8 if attempt < 2 else config.NAV_TIMEOUT_MS / 1000

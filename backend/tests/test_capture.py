@@ -91,6 +91,9 @@ def main() -> int:
         assert len(notes) == 5, f"found {len(notes)} notes"
 
         for note in (notes[0], notes[-1]):
+            # Pointer resting on the sidebar's More button: its tooltip covers rows.
+            page.hover("#sidemore")
+            assert page.locator("#tip").is_visible()
             zoom_notes.open_note(page, note)
             dest = config.TRANSCRIPTS_DIR / f"{note.metadata_id()}.md"
             result = zoom_notes.download_transcript(page, dest)
