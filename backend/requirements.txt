@@ -1,1 +1,4 @@
-playwright==1.65.2
+# Playwright >= 1.61 needs Python 3.10+. macOS's built-in Python (Xcode command
+# line tools) is 3.9, which the deploy wizard picks up as the system Python.
+playwright==1.65.2; python_version >= "3.10"
+playwright==1.55.0; python_version < "3.10"
