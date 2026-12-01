@@ -112,6 +112,32 @@ _MONTH_ABBR = {
 }
 
 
+_WEEKDAY_ABBR = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def _year_for(month: int, day: int, weekday: int, today) -> "date | None":
+    """Zoom shows 'Friday Dec 12' with no year: pick the most recent year in which
+    that date is not in the future and falls on that weekday (meetings are past).
+    Falls back to the most recent non-future year if no weekday matches.
+    """
+    from datetime import date, timedelta
+
+    latest = today + timedelta(days=1)  # time zones: allow "tomorrow"
+    fallback = None
+    for year in range(today.year, today.year - 8, -1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue  # Feb 29 in a non-leap year
+        if candidate > latest:
+            continue
+        if fallback is None:
+            fallback = candidate
+        if candidate.weekday() == weekday:
+            return candidate
+    return fallback
+
+
 def _parse_meeting_date(
     note: zoom_notes.NoteRef, *, today: datetime | None = None
 ) -> datetime:
@@ -132,29 +158,21 @@ def _parse_meeting_date(
 
     raw = when
     m = re.search(
-        r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+"
+        r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+"
         r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+"
         r"(\d{1,2})\b",
         raw,
         re.IGNORECASE,
     )
     if m:
-        month = _MONTH_ABBR[m.group(1)[:3].lower()]
-        day = int(m.group(2))
-        year = now.year
-        try:
-            candidate = datetime(year, month, day).date()
-        except ValueError:
-            candidate = None
-        if candidate is not None:
-            # UI omits year; if the day is far in the future, it was last year.
-            if (candidate - now).days > 180:
-                try:
-                    candidate = datetime(year - 1, month, day).date()
-                except ValueError:
-                    candidate = None
-            if candidate is not None:
-                return datetime(candidate.year, candidate.month, candidate.day)
+        day_found = _year_for(
+            _MONTH_ABBR[m.group(2)[:3].lower()],
+            int(m.group(3)),
+            _WEEKDAY_ABBR[m.group(1)[:3].lower()],
+            now,
+        )
+        if day_found is not None:
+            return datetime(day_found.year, day_found.month, day_found.day)
 
     m = re.search(
         r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
@@ -234,6 +252,35 @@ def _order_notes_for_processing(
         if cut is not None and cut > 0:
             known = known[cut:] + known[:cut]
     return due + known
+
+
+def _remove_relocated(index: IndexStore, note_id: str, dest: Path) -> None:
+    """Delete this note's previous file when a re-sync saved it under a new path
+    (e.g. a corrected meeting date), so the vault doesn't keep a stale duplicate.
+
+    Only a file the index says this sync wrote, inside the transcripts folder and
+    named with this note's id, is ever removed.
+    """
+    rec = index.get(note_id) or {}
+    rel = rec.get("file") or ""
+    if not rel:
+        return
+    old = Path(rel) if Path(rel).is_absolute() else config.BASE_DIR / rel
+    try:
+        old_res, dest_res = old.resolve(), dest.resolve()
+        old_res.relative_to(config.TRANSCRIPTS_DIR.resolve())
+    except (OSError, ValueError):
+        return
+    key = rec.get("id") or note_id
+    ids = {note_id, key, *(rec.get("aliases") or [])}
+    if old_res == dest_res or not any(f"__{i}." in old_res.name for i in ids if i):
+        return
+    try:
+        if old_res.is_file():
+            old_res.unlink()
+            log.info("Removed previous copy at old path: %s", old_res.name)
+    except OSError as exc:
+        log.warning("Could not remove previous copy %s: %s", old_res.name, exc)
 
 
 def _scan_scope(source: str, list_type: str) -> str:
@@ -399,6 +446,7 @@ def process_notes(
             continue
 
         if result.outcome == DownloadOutcome.DOWNLOADED:
+            _remove_relocated(index, note_id, dest)
             try:
                 rel = str(dest.relative_to(config.BASE_DIR))
             except ValueError:
@@ -559,7 +607,7 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
     backfill = index.requeue_pre_transcript()
     if backfill:
         log.info(
-            "Re-queued %d already-downloaded note(s) to append the raw transcript.",
+            "Re-queued %d already-downloaded note(s) to regenerate in the current layout.",
             backfill,
         )
 

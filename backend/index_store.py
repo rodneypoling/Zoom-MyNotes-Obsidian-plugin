@@ -25,9 +25,10 @@ STATUS_RETRYABLE = "retryable"
 INDEX_VERSION = 2
 
 # Bumped whenever the saved note layout changes. Downloaded records below this
-# are re-queued once so they are regenerated with the newest layout (e.g. the
-# raw transcript appended at the bottom).
-CONTENT_VERSION = 2
+# are re-queued once so they are regenerated with the newest layout.
+#   2: raw transcript appended at the bottom
+#   3: note saved from Zoom's Export > Markdown; transcript tidied per turn
+CONTENT_VERSION = 3
 
 
 class IndexCorruptError(Exception):
@@ -185,7 +186,7 @@ class IndexStore:
             rec["status"] = STATUS_RETRYABLE
             rec["next_retry"] = ""
             rec["last_outcome"] = "requeued_pre_transcript"
-            rec["last_error"] = "requeued to append raw transcript"
+            rec["last_error"] = "requeued to regenerate in the current note layout"
             self.transcripts[key] = rec
             count += 1
         if count:

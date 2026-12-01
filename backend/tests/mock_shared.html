@@ -36,6 +36,11 @@
   <button aria-label="Back">Back</button>
   <button aria-label="More menu" aria-haspopup="menu" id="kebab" style="position:absolute;top:8px;right:8px">⋯</button>
   <div role="menu" id="menu">
+    <div role="menuitem" id="export" aria-haspopup="menu">Export</div>
+    <div role="menu" id="exportmenu" style="display:none; position:static">
+      <div role="menuitem">Microsoft Word (.docx)</div>
+      <div role="menuitem" id="md">Markdown (.md)</div>
+    </div>
     <div role="menuitem" id="copy">Copy page content</div>
     <div role="menuitem" id="dl">Download transcript</div>
   </div>
@@ -86,7 +91,12 @@ function render() {
       '<div role="cell"><a href="#">' + n.title + '</a></div>' +
       '<div role="cell"><span>' + n.by.split(" ").map(w => w[0]).join("") + '</span> ' + n.by + '</div>' +
       '<div role="cell">' + n.when + '</div><div role="cell">' + n.when + '</div>';
-    r.querySelector("a").onclick = (e) => { e.preventDefault(); openDoc(n); };
+    r.querySelector("a").onclick = (e) => {
+      e.preventDefault();
+      // Like Zoom: shared My Notes open in a pop-up viewer, summaries in place.
+      if (n.type === "My Notes") window.open("/mock_mynotes.html?id=" + n.id + "&t=" + encodeURIComponent(n.title), "_blank");
+      else openDoc(n);
+    };
     spacer.appendChild(r);
   }
 }
@@ -144,7 +154,7 @@ document.getElementById("copy").onclick = async () => {
   menu.style.display = "none";
 };
 document.getElementById("dl").onclick = () => {
-  const blob = new Blob(["00:00 Speaker A: transcript line for " + current.title + "\n"], { type: "text/plain" });
+  const blob = new Blob(["15:29:37 --> 15:29:40\nSpeaker A: transcript line for " + current.title + "\n\n15:29:41 --> 15:29:44\nSpeaker B: Sure:\nsecond line.\n"], { type: "text/plain" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "transcript.txt";
@@ -154,5 +164,26 @@ document.getElementById("dl").onclick = () => {
   menu.style.display = "none";
 };
 render();
+
+// Export > Markdown (.md), like Zoom: a submenu that downloads the note as .md.
+function downloadText(name, text) {
+  const blob = new Blob([text], { type: "text/markdown" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+const sub = document.getElementById("exportmenu");
+const exportItem = document.getElementById("export");
+exportItem.onmouseenter = () => { sub.style.display = "block"; };
+exportItem.onclick = () => { sub.style.display = "block"; };
+document.getElementById("md").onclick = () => {
+  downloadText(current.title + ".md",
+    "﻿## Quick recap\r\n\r\nSummary body for " + current.title + ".   \r\n\r\n\r\n## Next steps\r\n\r\n- **Rodney:** follow up\r\n");
+  menu.style.display = "none"; sub.style.display = "none";
+};
+document.addEventListener("keydown", e => { if (e.key === "Escape") sub.style.display = "none"; });
 </script>
 </body></html>

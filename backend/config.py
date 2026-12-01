@@ -21,7 +21,8 @@ _DEFAULT_NOTES_URL = "https://docs.zoom.us/notes?from=client"
 NOTES_URL = os.environ.get("ZOOM_NOTES_URL", _DEFAULT_NOTES_URL)
 
 # Hostnames allowed for automated navigation (authenticated browser).
-_DEFAULT_ALLOWED_HOSTS = ("docs.zoom.us",)
+# mynotes.zoom.us is the viewer a shared "My Notes" note opens in (a pop-up).
+_DEFAULT_ALLOWED_HOSTS = ("docs.zoom.us", "mynotes.zoom.us")
 ALLOWED_HOSTS = tuple(
     h.strip().lower()
     for h in os.environ.get("ZOOM_ALLOWED_HOSTS", ",".join(_DEFAULT_ALLOWED_HOSTS)).split(",")
@@ -129,13 +130,14 @@ def new_context(browser, use_saved_state: bool = True):
     ctx = browser.new_context(**kwargs)
     ctx.set_default_navigation_timeout(NAV_TIMEOUT_MS)
     ctx.set_default_timeout(ACTION_TIMEOUT_MS)
-    try:
-        ctx.grant_permissions(
-            ["clipboard-read", "clipboard-write"],
-            origin="https://docs.zoom.us",
-        )
-    except Exception:
-        pass
+    for host in ALLOWED_HOSTS:
+        try:
+            ctx.grant_permissions(
+                ["clipboard-read", "clipboard-write"],
+                origin=f"https://{host}",
+            )
+        except Exception:
+            pass
     return ctx
 
 

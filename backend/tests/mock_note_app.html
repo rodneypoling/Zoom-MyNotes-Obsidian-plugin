@@ -18,6 +18,11 @@
   <h1 id="title"></h1>
   <button id="kebab" aria-label="More" aria-haspopup="menu">⋮</button>
   <div role="menu" id="menu">
+    <div role="menuitem" id="export" aria-haspopup="menu">Export</div>
+    <div role="menu" id="exportmenu" style="display:none; position:static">
+      <div role="menuitem">Microsoft Word (.docx)</div>
+      <div role="menuitem" id="md">Markdown (.md)</div>
+    </div>
     <div role="menuitem" id="copy">Copy page content</div>
     <div role="menuitem" id="dl">Download transcript</div>
   </div>
@@ -37,6 +42,7 @@ notes.forEach((n, i) => {
     document.getElementById("main").hidden = false;
     document.getElementById("title").textContent = n.title;
     document.getElementById("body").textContent = "Summary body for " + n.title + ". Decisions and action items.";
+    document.getElementById("export").style.display = i === notes.length - 1 ? "none" : "block";
   };
   list.appendChild(d);
 });
@@ -48,7 +54,7 @@ document.getElementById("copy").onclick = async () => {
   menu.style.display = "none";
 };
 document.getElementById("dl").onclick = () => {
-  const blob = new Blob(["00:00 Speaker A: transcript line for " + current.title + "\n"], { type: "text/plain" });
+  const blob = new Blob(["15:29:37 --> 15:29:40\nSpeaker A: transcript line for " + current.title + "\n\n15:29:41 --> 15:29:44\nSpeaker B: Sure:\nsecond line.\n"], { type: "text/plain" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "transcript.txt";
@@ -57,5 +63,26 @@ document.getElementById("dl").onclick = () => {
   a.remove();
   menu.style.display = "none";
 };
+
+// Export > Markdown (.md), like Zoom: a submenu that downloads the note as .md.
+function downloadText(name, text) {
+  const blob = new Blob([text], { type: "text/markdown" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+const sub = document.getElementById("exportmenu");
+const exportItem = document.getElementById("export");
+exportItem.onmouseenter = () => { sub.style.display = "block"; };
+exportItem.onclick = () => { sub.style.display = "block"; };
+document.getElementById("md").onclick = () => {
+  downloadText(current.title + ".md",
+    "﻿## Quick recap\r\n\r\nSummary body for " + current.title + ".   \r\n\r\n\r\n## Next steps\r\n\r\n- **Rodney:** follow up\r\n");
+  menu.style.display = "none"; sub.style.display = "none";
+};
+document.addEventListener("keydown", e => { if (e.key === "Escape") sub.style.display = "none"; });
 </script>
 </body></html>

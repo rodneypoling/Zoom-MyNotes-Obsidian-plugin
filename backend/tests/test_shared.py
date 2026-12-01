@@ -94,6 +94,27 @@ def check_ids() -> None:
     print("  ids ok")
 
 
+def check_relocate() -> None:
+    import sync
+
+    config.ensure_dirs()
+    idx = IndexStore.load(TMP / "relocate-index.json")
+    old = config.TRANSCRIPTS_DIR / "2026-12" / "2026-12-12-App_redesign__docZZZ123.md"
+    mine = config.TRANSCRIPTS_DIR / "2026-12" / "my own notes.md"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("old", encoding="utf-8")
+    mine.write_text("keep", encoding="utf-8")
+    idx.add("docZZZ123", title="App redesign", status="downloaded", file=str(old))
+    new = config.TRANSCRIPTS_DIR / "2025-12" / "2025-12-12-App_redesign__docZZZ123.md"
+    sync._remove_relocated(idx, "docZZZ123", new)
+    assert not old.exists(), "stale copy at the old path not removed"
+    assert mine.exists()
+    idx.add("docYYY456", title="Other", status="downloaded", file=str(mine))
+    sync._remove_relocated(idx, "docYYY456", new)
+    assert mine.exists(), "removed a file not named with the note id"
+    print("  relocate ok")
+
+
 def check_index_scopes() -> None:
     idx = IndexStore.load(TMP / "scope-index.json")
     idx.mark_scan(watermark_ids=["mine"])
@@ -105,7 +126,19 @@ def check_index_scopes() -> None:
 
 
 def check_sync_date() -> None:
+    import datetime as dt
     import sync
+
+    today = dt.date(2026, 11, 30)
+    # Zoom omits the year: use the weekday to pick it (meetings are in the past).
+    assert sync._year_for(12, 12, 4, today) == dt.date(2025, 12, 12)  # Friday
+    assert sync._year_for(11, 30, 0, today) == dt.date(2026, 11, 30)  # Monday, today
+    assert sync._year_for(12, 1, 1, today) == dt.date(2026, 12, 1)    # "tomorrow" (time zones)
+    assert sync._year_for(2, 29, 3, today) == dt.date(2024, 2, 29)    # leap day
+    note = zoom_notes.NoteRef(index=0, title="App redesign - weekly sync", source="shared",
+                              opened_date="Friday Dec 12, 10:00 - 10:30")
+    day = sync._parse_meeting_date(note, today=dt.datetime(2026, 11, 30))
+    assert day.date() == dt.date(2025, 12, 12), day
 
     note = zoom_notes.NoteRef(index=0, title="Shared meeting", source="shared",
                               opened_date="Monday Nov 30, 12:59 - 14:01")
@@ -116,6 +149,7 @@ def check_sync_date() -> None:
 
 def check_browser(url: str) -> None:
     config.SHARED_URL = url
+    config.ALLOWED_HOSTS = tuple(config.ALLOWED_HOSTS) + ("127.0.0.1",)
     config.ensure_dirs()
     session = _session()
     try:
@@ -142,20 +176,29 @@ def check_browser(url: str) -> None:
         result = zoom_notes.download_transcript(page, dest)
         assert result.outcome == zoom_notes.DownloadOutcome.DOWNLOADED, (result.outcome, result.error)
         assert not result.has_transcript, "meeting summaries have no transcript"
-        assert "docid1030" in dest.read_text(encoding="utf-8")
+        saved = dest.read_text(encoding="utf-8")
+        assert saved.startswith("## Quick recap"), saved[:80]  # via Export > Markdown
+        assert "Summary body for Weekly sync" in saved and "## Transcript" not in saved
         print("  open + capture summary ok (no transcript)")
 
         # Shared My Notes: summary + transcript.
         assert zoom_notes.open_shared_list(page, "My Notes")
         mine = zoom_notes.collect_shared_notes(page, "My Notes")
         assert [n.title for n in mine] == ["Shared meeting 7"], [n.title for n in mine]
-        zoom_notes.open_shared_note(page, mine[0])
+        zoom_notes.open_shared_note(page, mine[0])  # opens a pop-up viewer
+        assert "mock_mynotes.html" in page.url, page.url
+        assert len(page.context.pages) == 1, "pop-up left open"
+        assert mine[0].note_id == "docid1007", mine[0].note_id
+        assert mine[0].opened_date.startswith("Tuesday Aug 11"), mine[0].opened_date
         dest = config.TRANSCRIPTS_DIR / f"{mine[0].stable_id()}.md"
         result = zoom_notes.download_transcript(page, dest)
         assert result.outcome == zoom_notes.DownloadOutcome.DOWNLOADED, (result.outcome, result.error)
         assert result.has_transcript
-        assert "transcript line for Shared meeting 7" in dest.read_text(encoding="utf-8")
-        print("  shared My Notes ok (summary + transcript)")
+        saved = dest.read_text(encoding="utf-8")
+        assert saved.startswith("## Key Outcomes\n\nViewer summary for Shared meeting 7."), saved[:90]
+        assert "**Alec Schweikert** (11:53:53): first viewer line for Shared meeting 7" in saved, saved
+        assert "**rodney** (11:54:02): reply." in saved, saved
+        print("  shared My Notes ok (pop-up viewer: Markdown + transcript)")
 
         check_process(page)
 
@@ -205,6 +248,7 @@ def main() -> int:
     check_ids()
     check_index_scopes()
     check_sync_date()
+    check_relocate()
     srv, url = _serve()
     try:
         check_browser(url)

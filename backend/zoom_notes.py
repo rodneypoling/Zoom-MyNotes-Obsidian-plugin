@@ -3,9 +3,11 @@
 Workflow:
   1. Open My Notes list at docs.zoom.us/notes
   2. Open each note
-  3. Top-right ⋮ menu → "Copy page content" (the note summary)
+  3. Top-right ⋮ menu → Export → "Markdown (.md)" (the note as Markdown);
+     falls back to ⋮ → "Copy page content" (plain text) if the export fails
   4. Top-right ⋮ menu → "Download transcript" (the raw transcript, when available)
-  5. Save one .md file: summary on top, raw transcript appended at the bottom
+  5. Save one .md file: the note on top, the transcript tidied into a
+     "## Transcript" section at the bottom
 
 Optionally (ZOOM_INCLUDE_SHARED=1) the same capture runs over Home >
 "Shared with me" (docs.zoom.us/shared): that list is a virtualized table,
@@ -20,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
@@ -144,6 +147,7 @@ OPENED_TITLE_DENYLIST = {
 
 _ID_FROM_URL = re.compile(
     r"/(?:notes|doc)/([A-Za-z0-9_\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\-]{6,})"
+    r"|//mynotes\.[^/]+/([A-Za-z0-9_\-]{6,})"
 )
 
 
@@ -281,7 +285,7 @@ def _note_id_from_url(url: str) -> str:
     m = _ID_FROM_URL.search(url or "")
     if not m:
         return ""
-    return m.group(1) or m.group(2) or ""
+    return m.group(1) or m.group(2) or m.group(3) or ""
 
 
 def _clean(text: str) -> str:
@@ -883,6 +887,34 @@ def read_meeting_when(page: Page) -> str:
     return _clean(m.group(0)) if m else ""
 
 
+def _follow_popup(page: Page, popup: Page) -> None:
+    """Load a pop-up's URL in the main page and close the pop-up.
+
+    Keeps every capture on the one page sync passes around. Only hosts in
+    ZOOM_ALLOWED_HOSTS are followed.
+    """
+    url = ""
+    try:
+        deadline = time.monotonic() + config.NAV_TIMEOUT_MS / 1000
+        while time.monotonic() < deadline:
+            url = popup.url or ""
+            if url and url != "about:blank":
+                break
+            popup.wait_for_timeout(250)
+    finally:
+        try:
+            popup.close()
+        except PWError:
+            pass
+    host = (urlparse(url).hostname or "").lower()
+    if host not in config.ALLOWED_HOSTS:
+        raise RuntimeError(
+            f"Shared note opened {config.redact_url(url) or 'a blank page'}, "
+            "which is not on an allowed Zoom host"
+        )
+    page.goto(url, wait_until="domcontentloaded")
+
+
 def open_shared_note(page: Page, note: NoteRef) -> None:
     """Open a Shared with me row (navigates to its /doc/<id> page) and verify it."""
     if not open_shared_list(page, note.list_type):
@@ -894,28 +926,48 @@ def open_shared_note(page: Page, note: NoteRef) -> None:
 
     row = page.locator(f'[role="row"][aria-rowindex="{idx}"]').first
     link = row.get_by_role("link").first
-    opened = False
+    # Meeting summaries open in place as /doc/<id>; a shared "My Notes" opens a
+    # pop-up viewer (mynotes.zoom.us/<id>). Watch for either.
+    popups: List[Page] = []
+
+    def _on_page(new_page: Page) -> None:
+        popups.append(new_page)
+
+    page.context.on("page", _on_page)
+    opened = ""
     problem = "did not open"
-    for attempt in range(3):
-        # A late pop-up (welcome survey) can swallow the click; close and retry.
-        dismiss_dialogs(page)
-        target = link if link.count() else row
-        err = _safe_click(target)
-        if err:
-            problem = f"click failed: {err}"
-        try:
-            page.wait_for_url(
-                re.compile(r"/doc/"),
-                timeout=8000 if attempt < 2 else config.NAV_TIMEOUT_MS,
-            )
-            opened = True
-            break
-        except (PWTimeoutError, PWError):
+    try:
+        for attempt in range(3):
+            # A late pop-up (welcome survey) can swallow the click; close and retry.
+            dismiss_dialogs(page)
+            target = link if link.count() else row
+            err = _safe_click(target)
+            if err:
+                problem = f"click failed: {err}"
+            wait_s = 8 if attempt < 2 else config.NAV_TIMEOUT_MS / 1000
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                if "/doc/" in (page.url or ""):
+                    opened = "doc"
+                    break
+                if popups:
+                    opened = "popup"
+                    break
+                page.wait_for_timeout(250)
+            if opened:
+                break
             _dismiss_menu(page)
             if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
                 problem = "row scrolled out of reach"
+    finally:
+        try:
+            page.context.remove_listener("page", _on_page)
+        except Exception:
+            pass
     if not opened:
         raise RuntimeError(f"Shared note {note.title!r} {problem}")
+    if opened == "popup":
+        _follow_popup(page, popups[-1])
     page.wait_for_timeout(2500)
     dismiss_dialogs(page)
     _wait_opened(page, note)
@@ -1276,6 +1328,184 @@ def _capture_summary_text(page: Page) -> tuple[str, str, str]:
     return "", "retryable", detail
 
 
+def _menuitem_named(page: Page, pattern: re.Pattern[str]) -> Optional[Locator]:
+    """Visible menu item whose accessible name or text matches pattern."""
+    item = _menuitem_by_name(page, pattern)
+    if item is not None:
+        return item
+    try:
+        loc = page.locator('[role="menuitem"]').filter(has_text=pattern)
+        for i in range(min(loc.count(), 10)):
+            if loc.nth(i).is_visible():
+                return loc.nth(i)
+    except PWError:
+        pass
+    return None
+
+
+def _tidy_markdown(text: str) -> str:
+    """Normalize Zoom's exported Markdown: BOM, CRLF, trailing spaces, blank runs."""
+    text = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in text.split("\n")]
+    out: List[str] = []
+    for ln in lines:
+        if not ln and out and not out[-1]:
+            continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _capture_markdown_export(page: Page) -> tuple[str, str, str]:
+    """⋮ → Export → Markdown (.md) → downloaded file text.
+
+    Returns (text, status, detail). status is one of:
+      "ok"      Markdown captured
+      "absent"  no Export / Markdown menu item (caller falls back to copy)
+      "failed"  the item was there but the download failed
+    """
+    kebabs = _all_kebabs(page)
+    if not kebabs:
+        return "", "absent", "page options (⋮) not found"
+
+    last_error = "Export > Markdown menu item missing"
+    saw_item = False
+    for kebab in kebabs[:6]:
+        _dismiss_menu(page)
+        if _safe_click(kebab):
+            continue
+        page.wait_for_timeout(700)
+        export = _menuitem_named(page, re.compile(r"^\s*export\s*$", re.I))
+        if export is None:
+            _dismiss_menu(page)
+            continue
+        # The format list is a submenu: hovering opens it; click as a fallback.
+        try:
+            export.hover(timeout=3000)
+        except PWError:
+            pass
+        page.wait_for_timeout(500)
+        target = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if target is None:
+            _safe_click(export, timeout_ms=3000)
+            page.wait_for_timeout(500)
+            target = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if target is None:
+            _dismiss_menu(page)
+            continue
+        saw_item = True
+        if _is_disabled(target):
+            _dismiss_menu(page)
+            return "", "absent", "Markdown export disabled"
+        try:
+            with page.expect_download(timeout=config.DOWNLOAD_TIMEOUT_MS) as dl_info:
+                click_err = _safe_click(target, timeout_ms=4000)
+                if click_err:
+                    raise PWError(click_err)
+            download = dl_info.value
+            tmp = config.DATA_DIR / f".export-{uuid.uuid4().hex}.tmp"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            download.save_as(str(tmp))
+            try:
+                text = tmp.read_text(encoding="utf-8", errors="replace")
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        except (PWTimeoutError, PWError) as exc:
+            last_error = f"Markdown export failed: {str(exc)[:200]}"
+            _dismiss_menu(page)
+            continue
+        _dismiss_menu(page)
+        text = _tidy_markdown(text)
+        if len(text) >= 20:
+            return text, "ok", ""
+        last_error = "exported Markdown was empty"
+    return "", ("failed" if saw_item else "absent"), last_error
+
+
+# "15:29:37 --> 15:29:40" (Zoom) or "00:00:01.000 --> 00:00:04.000" (WebVTT).
+_CUE_TIME = re.compile(
+    r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)(?:[.,]\d+)?\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?"
+)
+_SPEAKER = re.compile(r"^([^:\n]{1,80}?):\s+(.*)$", re.S)
+
+
+_CLOCK_ONLY = re.compile(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$")
+_INITIALS = re.compile(r"^[A-Z]{1,3}$")
+
+
+def _format_viewer_transcript(text: str) -> str:
+    """The My Notes viewer's transcript: speaker name, a time line, then text.
+
+        AS
+        Alec Schweikert
+        11:53:53
+        I've been pretty nice to you this trip.
+    """
+    lines = [ln.strip() for ln in text.split("\n")]
+    starts = [
+        i for i, ln in enumerate(lines)
+        if _CLOCK_ONLY.match(ln) and i > 0 and lines[i - 1] and not _CLOCK_ONLY.match(lines[i - 1])
+    ]
+    turns: List[str] = []
+    for n, i in enumerate(starts):
+        speaker = lines[i - 1]
+        end = starts[n + 1] - 1 if n + 1 < len(starts) else len(lines)
+        body = [ln for ln in lines[i + 1:end] if ln]
+        # The next turn's avatar initials sit just above its speaker name.
+        if n + 1 < len(starts) and body and _INITIALS.match(body[-1]):
+            body.pop()
+        said = " ".join(body)
+        if said:
+            turns.append(f"**{speaker}** ({_CLOCK_ONLY.match(lines[i]).group(1)}): {said}")
+    return "\n\n".join(turns)
+
+
+def format_transcript(raw: str) -> str:
+    """Turn Zoom's downloaded transcript into one Markdown line per turn.
+
+        15:29:37 --> 15:29:40
+        rodney: Yes, good afternoon.
+    becomes
+        **rodney** (15:29:37): Yes, good afternoon.
+
+    Returns "" when raw has no recognizable cues (caller keeps it verbatim).
+    """
+    text = (raw or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    turns: List[str] = []
+    stamp = ""
+    body: List[str] = []
+
+    def flush() -> None:
+        said = " ".join(b.strip() for b in body if b.strip())
+        if stamp and said:
+            m = _SPEAKER.match(said)
+            if m:
+                turns.append(f"**{m.group(1).strip()}** ({stamp}): {m.group(2).strip()}")
+            else:
+                turns.append(f"({stamp}): {said}")
+
+    if not any(_CUE_TIME.match(ln) for ln in text.split("\n")):
+        return _format_viewer_transcript(text)
+
+    for line in text.split("\n"):
+        m = _CUE_TIME.match(line)
+        if m:
+            if body and body[-1].strip().isdigit():
+                body.pop()  # WebVTT cue number for this cue
+            flush()
+            stamp, body = m.group(1), []
+            continue
+        if not stamp:
+            continue  # header (WEBVTT, title) before the first cue
+        if not line.strip():
+            continue
+        body.append(line)
+    flush()
+    return "\n\n".join(turns)
+
+
 def _is_disabled(locator: Locator) -> bool:
     """True if a menu item is present but disabled/greyed out."""
     try:
@@ -1373,11 +1603,15 @@ def _capture_raw_transcript(page: Page) -> tuple[str, str, str]:
 
 
 def _compose_markdown(summary: str, transcript: str) -> str:
-    """Summary on top; raw transcript appended under a heading when present."""
+    """Note on top; transcript tidied into a '## Transcript' section when present."""
     body = (summary or "").strip()
     tx = (transcript or "").strip()
     if tx:
-        body = f"{body}\n\n---\n\n## Raw transcript\n\n{tx}"
+        tidy = format_transcript(tx)
+        if tidy:
+            body = f"{body}\n\n## Transcript\n\n{tidy}"
+        else:
+            body = f"{body}\n\n## Transcript\n\n```text\n{tx}\n```"
     return body
 
 
@@ -1412,14 +1646,131 @@ def _extract_transcript_from_page(page: Page) -> str:
     return best
 
 
-def download_transcript(page: Page, dest: Path) -> DownloadResult:
-    """Capture a note as one .md: summary (Copy page content) + raw transcript.
+def _visible_button(page: Page, name: str, *, popup: Optional[bool] = None) -> Optional[Locator]:
+    """Visible button with this exact name; popup filters on aria-haspopup."""
+    try:
+        loc = page.get_by_role("button", name=name, exact=True)
+        for i in range(min(loc.count(), 10)):
+            item = loc.nth(i)
+            if not item.is_visible():
+                continue
+            if popup is not None:
+                has = (item.get_attribute("aria-haspopup") or "").lower() in ("true", "menu")
+                if has != popup:
+                    continue
+            return item
+    except PWError:
+        pass
+    return None
 
-    Kept name for sync.py compatibility. The summary is captured first, then the
-    raw transcript via the 'Download transcript' menu item (when available) is
-    appended at the bottom under a heading.
+
+def _is_notes_viewer(page: Page) -> bool:
+    """The mynotes.zoom.us viewer (shared My Notes): Notes / Transcript tabs."""
+    return (
+        _visible_button(page, "Copy summary") is not None
+        or _visible_button(page, "Copy transcript") is not None
+    )
+
+
+def _viewer_tab(page: Page, name: str) -> None:
+    btn = _visible_button(page, name)
+    if btn is not None:
+        _safe_click(btn, timeout_ms=4000)
+        page.wait_for_timeout(1200)
+
+
+def _download_text(page: Page, trigger: Locator, label: str) -> tuple[str, str]:
+    """Click trigger, capture the download, return (text, error)."""
+    try:
+        with page.expect_download(timeout=config.DOWNLOAD_TIMEOUT_MS) as dl_info:
+            err = _safe_click(trigger, timeout_ms=4000)
+            if err:
+                raise PWError(err)
+        download = dl_info.value
+        tmp = config.DATA_DIR / f".{label}-{uuid.uuid4().hex}.tmp"
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        download.save_as(str(tmp))
+        try:
+            return tmp.read_text(encoding="utf-8", errors="replace"), ""
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    except (PWTimeoutError, PWError) as exc:
+        return "", f"{label} download failed: {str(exc)[:200]}"
+
+
+def _copy_button_text(page: Page, name: str) -> str:
+    btn = _visible_button(page, name)
+    if btn is None:
+        return ""
+    _clear_clipboard(page)
+    if _safe_click(btn, timeout_ms=4000):
+        return ""
+    text = ""
+    for _ in range(10):
+        page.wait_for_timeout(250)
+        text = _read_clipboard(page)
+        if text.strip():
+            break
+    return text
+
+
+def _capture_viewer(page: Page) -> tuple[str, str, str]:
+    """Shared My Notes viewer: (note markdown, transcript, detail)."""
+    detail = ""
+    _viewer_tab(page, "Notes")
+    note = ""
+    menu_btn = _visible_button(page, "Download", popup=True)
+    if menu_btn is not None and _safe_click(menu_btn, timeout_ms=4000) is None:
+        page.wait_for_timeout(600)
+        md = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if md is not None:
+            note, detail = _download_text(page, md, "export")
+            note = _tidy_markdown(note)
+        _dismiss_menu(page)
+    if len(note) < 20:
+        if detail:
+            _log.warning("Markdown download failed (%s); using Copy summary.", detail)
+        note = _copy_button_text(page, "Copy summary").strip()
+
+    _viewer_tab(page, "Transcript")
+    transcript = ""
+    dl_btn = _visible_button(page, "Download", popup=False)
+    if dl_btn is not None:
+        transcript, t_err = _download_text(page, dl_btn, "transcript")
+        if t_err:
+            detail = t_err
+    if not transcript.strip():
+        transcript = _copy_button_text(page, "Copy transcript")
+    _viewer_tab(page, "Notes")
+    return note, transcript, detail
+
+
+def download_transcript(page: Page, dest: Path) -> DownloadResult:
+    """Capture a note as one .md: the note + its transcript.
+
+    Kept name for sync.py compatibility. The note comes from Zoom's Export >
+    Markdown (Copy page content if that fails); then the transcript from the
+    'Download transcript' menu item (when available) is tidied and appended
+    under '## Transcript'.
     """
-    summary, s_status, s_detail = _capture_summary_text(page)
+    if _is_notes_viewer(page):
+        note, transcript, detail = _capture_viewer(page)
+        if not note.strip():
+            save_diagnostics(page, f"viewer-fail-{dest.stem[:40]}")
+            return DownloadResult(DownloadOutcome.RETRYABLE, error=detail or "note capture failed")
+        result = _write_text_download(dest, _compose_markdown(note, transcript))
+        result.has_transcript = bool(transcript.strip())
+        return result
+
+    summary, m_status, m_detail = _capture_markdown_export(page)
+    s_status, s_detail = "ok", ""
+    if not summary.strip():
+        if m_status == "failed":
+            _log.warning("Markdown export failed (%s); using Copy page content.", m_detail)
+        summary, s_status, s_detail = _capture_summary_text(page)
 
     if not summary.strip():
         # Fallback scrape of the open note body.

@@ -1,0 +1,60 @@
+<!doctype html>
+<!-- Stand-in for the mynotes.zoom.us viewer a shared "My Notes" note opens in
+     (as a pop-up): Notes / Transcript tabs, "Copy summary" + a "Download" menu
+     (PDF / Word / Markdown) on Notes, "Copy transcript" + a direct "Download"
+     on Transcript. Query: ?id=<note id>&t=<title> -->
+<html><head><meta charset="utf-8"><title>My Notes viewer</title>
+<style>
+  body { font-family:sans-serif; margin:16px }
+  [role=menu] { display:none; position:absolute; background:#eee }
+  [role=menuitem] { display:block; padding:6px 12px; cursor:pointer }
+</style></head>
+<body>
+<button aria-label="Back to Home">←</button>
+<h1 id="title"></h1>
+<div>Created time</div><div>Tuesday Aug 11, 11:53</div>
+<div>Owner</div><div>AS</div><div>Alec Schweikert</div>
+<button id="tab-notes">Notes</button> <button id="tab-tx">Transcript</button>
+<section id="notes">
+  <button id="copysum">Copy summary</button>
+  <button id="dlmenu" aria-haspopup="true">Download</button>
+  <div role="menu" id="menu">
+    <div role="menuitem">PDF (.pdf)</div>
+    <div role="menuitem">Microsoft Word (.docx)</div>
+    <div role="menuitem" id="md">Markdown (.md)</div>
+  </div>
+  <h2>Key Outcomes</h2><p id="sum"></p>
+</section>
+<section id="tx" hidden>
+  <button id="copytx">Copy transcript</button>
+  <button id="dltx">Download</button>
+  <div id="txbody"></div>
+</section>
+<script>
+const q = new URLSearchParams(location.search);
+const title = q.get("t") || "Shared note";
+document.title = title;
+document.getElementById("title").textContent = title;
+document.getElementById("sum").textContent = "Viewer summary for " + title + ".";
+document.getElementById("txbody").innerText =
+  "AS\nAlec Schweikert\n11:53:53\nfirst viewer line for " + title + "\nRP\nrodney\n11:54:02\nreply.";
+function dl(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+const menu = document.getElementById("menu");
+document.getElementById("tab-notes").onclick = () => { notes.hidden = false; tx.hidden = true; };
+document.getElementById("tab-tx").onclick = () => { notes.hidden = true; tx.hidden = false; };
+document.getElementById("dlmenu").onclick = () => { menu.style.display = "block"; };
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu.style.display = "none"; });
+document.getElementById("md").onclick = () => {
+  dl(title + ".md", "## Key Outcomes\r\n\r\nViewer summary for " + title + ".  \r\n");
+  menu.style.display = "none";
+};
+document.getElementById("copysum").onclick = () => navigator.clipboard.writeText("Key Outcomes\nViewer summary for " + title + ".");
+document.getElementById("dltx").onclick = () => dl("transcript.txt",
+  "11:53:53 --> 11:53:58\nAlec Schweikert: first viewer line for " + title + "\n\n11:54:02 --> 11:54:04\nrodney: reply.\n");
+document.getElementById("copytx").onclick = () => navigator.clipboard.writeText(document.getElementById("txbody").innerText);
+</script>
+</body></html>

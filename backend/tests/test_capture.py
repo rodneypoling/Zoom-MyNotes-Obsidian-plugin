@@ -64,9 +64,24 @@ def _session(use_saved_state: bool) -> procs.BrowserSession:
     ).start()
 
 
+def check_format_transcript() -> None:
+    fmt = zoom_notes.format_transcript
+    zoom = "15:29:37 --> 15:29:40\nrodney: Yes, good afternoon.\n\n15:29:40 --> 15:29:42\nAngela: Good, you?\n"
+    assert fmt(zoom) == "**rodney** (15:29:37): Yes, good afternoon.\n\n**Angela** (15:29:40): Good, you?"
+    vtt = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:04.000\nDhaval Shah: Hello.\n\n2\n00:00:05.500 --> 00:00:07.000\nno speaker here\n"
+    assert fmt(vtt) == "**Dhaval Shah** (00:00:01): Hello.\n\n(00:00:05): no speaker here", fmt(vtt)
+    viewer = "AS\nAlec Schweikert\n11:53:53\nI've been nice.\nAlso this.\nRP\nrodney\n11:54:02\nYou have.\n"
+    assert fmt(viewer) == "**Alec Schweikert** (11:53:53): I've been nice. Also this.\n\n**rodney** (11:54:02): You have.", fmt(viewer)
+    assert fmt("just some text") == ""
+    body = zoom_notes._compose_markdown("## Note", "just some text")
+    assert body.endswith("## Transcript\n\n```text\njust some text\n```"), body
+    print("  transcript formatting ok")
+
+
 def main() -> int:
     print(f"platform={sys.platform} channel={config.BROWSER_CHANNEL or '(bundled chromium)'}")
     config.ensure_dirs()
+    check_format_transcript()
     srv, url = _serve()
     session = _session(use_saved_state=False)
     try:
@@ -86,8 +101,20 @@ def main() -> int:
             text = dest.read_text(encoding="utf-8")
             assert f"Summary body for {note.title}" in text, text[:300]
             assert result.has_transcript, "transcript download not captured"
-            assert f"transcript line for {note.title}" in text, text[-300:]
-            print(f"  captured {note.title!r}: summary + transcript ({result.size} bytes)")
+            assert f"**Speaker A** (15:29:37): transcript line for {note.title}" in text, text[-300:]
+            assert "**Speaker B** (15:29:41): Sure: second line." in text, text[-300:]
+            assert "## Transcript" in text and "-->" not in text, text[-300:]
+            if note is notes[0]:
+                # Zoom's Export > Markdown, cleaned of BOM / CRLF / trailing spaces.
+                assert text.startswith("## Quick recap\n\nSummary body for"), text[:120]
+                assert "\r" not in text and "\ufeff" not in text and " \n" not in text
+                assert "\n\n\n" not in text, "blank-line runs not collapsed"
+                how = "Markdown export"
+            else:
+                # No Export menu on this mock note: falls back to Copy page content.
+                assert text.startswith(f"# {note.title}"), text[:120]
+                how = "copy fallback"
+            print(f"  captured {note.title!r} ({how}): note + transcript ({result.size} bytes)")
 
         config.save_storage_state(session.context)
         assert config.STORAGE_STATE.exists()

@@ -130,6 +130,12 @@ Then enable the plugin in Obsidian and reload.
 
 Transcripts appear under the configured vault folder (default `mynotes/`), often with month subfolders.
 
+Each meeting is one Markdown file: the note as Zoom exports it (**Export → Markdown**,
+with headings and bullets; *Copy page content* is used if the export isn't available),
+then a `## Transcript` section with one line per turn, e.g.
+`**rodney** (15:29:37): Yes, good afternoon.` Notes synced in an older layout are
+re-downloaded once and rewritten in place after an update that changes the layout.
+
 The only interactive step after deploy is **Zoom login** (SSO cannot be automated without your credentials).
 
 ## Commands
