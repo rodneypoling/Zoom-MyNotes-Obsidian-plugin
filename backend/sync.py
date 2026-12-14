@@ -243,10 +243,11 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     due_count = sum(1 for n in notes if _is_due(n, index))
     log.info("Found %d note(s) after scan/scroll (%d due).", len(notes), due_count)
     if not notes:
-        if zoom_notes.is_logged_in(page):
+        if zoom_notes.has_session(page):
             log.warning(
-                "No meeting notes parsed while authenticated. "
-                "Selectors may need updating (see zoom_notes.SELECTORS)."
+                "No meeting notes parsed while signed in at %s. "
+                "Selectors may need updating (see zoom_notes.SELECTORS).",
+                config.redact_url(page.url),
             )
             zoom_notes.save_diagnostics(page, f"empty-list-{datetime.now():%H%M%S}")
             return EXIT_DEGRADED
@@ -456,15 +457,125 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     return EXIT_DEGRADED if degraded else EXIT_OK
 
 
-def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
-    """Ensure session is authenticated. May stop and replace the session."""
-    page = session.page
-    page.goto(config.NOTES_URL, wait_until="domcontentloaded")
-    page.wait_for_timeout(3000)
+def _read_auth(page) -> str:
+    """Return notes, app, signin, or unknown from the current page."""
+    if zoom_notes.needs_signin(page):
+        return "signin"
     if zoom_notes.is_logged_in(page):
+        return "notes"
+    if config.classify_auth_url(page.url or "") == "app":
+        return "app"
+    return "unknown"
+
+
+def _open_notes(page) -> None:
+    try:
+        page.goto(config.NOTES_URL, wait_until="domcontentloaded")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Navigation to notes URL failed: %s", exc)
+
+
+def _try_reach_notes_list(page) -> bool:
+    """From a signed-in docs page, try to land on the My Notes shell. Headless."""
+    if zoom_notes.is_logged_in(page):
+        return True
+    bare = config.validate_notes_url(config.NOTES_URL).split("?", 1)[0]
+    current = (page.url or "").split("?", 1)[0].rstrip("/")
+    if bare and bare.rstrip("/") != current:
+        try:
+            page.goto(bare, wait_until="domcontentloaded")
+            page.wait_for_timeout(2000)
+        except Exception as exc:  # noqa: BLE001
+            log.info("Notes URL without query did not open: %s", exc)
+        if zoom_notes.is_logged_in(page):
+            return True
+    for sel in (
+        'a[href*="/notes"]',
+        'a:has-text("My Notes")',
+        '[role="link"]:has-text("My Notes")',
+        'button:has-text("My Notes")',
+    ):
+        try:
+            loc = page.locator(sel)
+            if loc.count() <= 0 or not loc.first.is_visible():
+                continue
+            loc.first.click(timeout=5000)
+            page.wait_for_timeout(2000)
+            if zoom_notes.is_logged_in(page):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return zoom_notes.is_logged_in(page)
+
+
+def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
+    """Ensure session is authenticated. May stop and replace the session.
+
+    A visible browser is opened only when Zoom actually redirects to a sign-in
+    page. Landing on docs.zoom.us/recent means the session is present; that
+    page is not a reason to pop a login window.
+    """
+    page = session.page
+    _open_notes(page)
+    # Zoom Docs is a SPA: /notes often redirects to /recent while still signed in.
+    # A sign-in URL has to stay up for a few seconds so a transient SSO redirect
+    # does not open a visible window.
+    deadline = time.time() + 15
+    state = "unknown"
+    signin_since = None
+    while time.time() < deadline:
+        state = _read_auth(page)
+        if state == "notes":
+            return session
+        if state == "signin":
+            if signin_since is None:
+                signin_since = time.time()
+            elif time.time() - signin_since >= 5:
+                break
+        else:
+            signin_since = None
+        try:
+            page.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    else:
+        state = _read_auth(page)
+
+    if state == "notes":
         return session
 
-    log.warning("Session expired or missing. Launching interactive login...")
+    if state == "app":
+        url = config.redact_url(page.url)
+        log.info(
+            "Zoom session is active at %s. The My Notes list is not showing, "
+            "so this is not a missing session. Staying headless.",
+            url,
+        )
+        if _try_reach_notes_list(page):
+            log.info("Opened the My Notes list without a visible login window.")
+        else:
+            log.warning(
+                "Still signed in at %s, but the My Notes shell never appeared. "
+                "Continuing headless.",
+                config.redact_url(page.url),
+            )
+        return session
+
+    url = config.redact_url(page.url)
+    if state == "unknown" and config.STORAGE_STATE.exists():
+        log.warning(
+            "Could not confirm the Zoom session (page is %s). Not opening a browser window.",
+            url or "blank",
+        )
+        raise RuntimeError(
+            f"Zoom page did not load an authenticated docs session ({url or 'blank'})."
+        )
+
+    log.warning(
+        "Session expired or missing (redirected to %s). "
+        "Opening a browser window for sign-in only.",
+        url or "a sign-in page",
+    )
     session.stop()
 
     if not login_module.interactive_login():
@@ -481,10 +592,21 @@ def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
     )
     session.start()
     page = session.page
-    page.goto(config.NOTES_URL, wait_until="domcontentloaded")
-    page.wait_for_timeout(3000)
-    if not zoom_notes.is_logged_in(page):
+    _open_notes(page)
+    deadline = time.time() + 15
+    state = "unknown"
+    while time.time() < deadline:
+        state = _read_auth(page)
+        if state in ("signin", "notes", "app"):
+            break
+        try:
+            page.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    if state == "signin" or not zoom_notes.has_session(page):
         raise RuntimeError("Still not authenticated after interactive login.")
+    if state != "notes":
+        _try_reach_notes_list(page)
     return session
 
 

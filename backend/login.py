@@ -23,10 +23,14 @@ import zoom_notes
 
 
 def _logged_in_page(context):
-    """Return the first open page/tab that looks authenticated, else None."""
+    """Return the first open tab that has a Zoom Docs session, else None.
+
+    Success is a signed-in docs page (including /recent), not only the My Notes
+    shell. The window can close as soon as sign-in finishes.
+    """
     for pg in list(context.pages):
         try:
-            if zoom_notes.is_logged_in(pg):
+            if zoom_notes.has_session(pg):
                 return pg
         except PWError:
             continue
@@ -66,7 +70,10 @@ def interactive_login(wait_seconds: int = None) -> bool:
             print(f"Initial navigation warning: {exc}", flush=True)
 
         print("Please complete the sign-in in the browser window.", flush=True)
-        print(f"Waiting up to {wait_seconds}s for the notes list to appear...", flush=True)
+        print(
+            f"Waiting up to {wait_seconds}s for Zoom Docs to finish signing in...",
+            flush=True,
+        )
 
         # Let redirects settle before auth checks.
         time.sleep(5)

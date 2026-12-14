@@ -31,6 +31,18 @@ ALLOWED_HOSTS = tuple(
 # Substring that indicates we were bounced to a sign-in page (not logged in).
 SIGNIN_URL_MARKERS = ("/signin", "zoom.us/signin", "/oauth", "/saml")
 
+# Authenticated Zoom Docs routes. /notes often redirects here while the session
+# is still valid; this is not a sign-in page.
+_APP_PATH_PREFIXES = (
+    "/recent",
+    "/notes",
+    "/home",
+    "/starred",
+    "/shared",
+    "/doc",
+    "/document",
+)
+
 # --- Filesystem -----------------------------------------------------------
 STORAGE_STATE = BASE_DIR / "storage_state.json"
 DATA_DIR = Path(os.environ.get("ZOOM_DATA_DIR", str(BASE_DIR / "data")))
@@ -269,6 +281,31 @@ def ensure_dirs() -> None:
     TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def classify_auth_url(url: str) -> str:
+    """Classify a browser URL as ``signin``, ``app``, or ``other``.
+
+    ``app`` is an authenticated Zoom Docs route (for example ``/recent`` or
+    ``/notes``). It does not mean the My Notes list is on screen. ``signin``
+    means Zoom bounced the browser to a login, OAuth, or SAML page.
+    """
+    raw = url or ""
+    lower = raw.lower()
+    if any(marker in lower for marker in SIGNIN_URL_MARKERS):
+        return "signin"
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return "other"
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        return "other"
+    path = (parsed.path or "/").lower().rstrip("/") or "/"
+    for prefix in _APP_PATH_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return "app"
+    return "other"
 
 
 def redact_url(url: str) -> str:

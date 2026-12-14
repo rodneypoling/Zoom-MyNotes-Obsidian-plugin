@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import List, Optional, Sequence, Set
-from urllib.parse import urlparse
 
 from playwright.sync_api import (
     Error as PWError,
@@ -233,7 +232,12 @@ def _all_visible(page: Page, candidates: Sequence[str], *, root: Locator = None)
 
 
 def is_logged_in(page: Page) -> bool:
-    """DOM-first auth check against the notes app shell."""
+    """True only when the My Notes shell is visible.
+
+    A false result does not mean the Zoom session is missing. Signed-in Zoom
+    Docs often sits on ``/recent``, which has no "My Notes" / Import / Shared
+    folders chrome. Use ``has_session`` for that.
+    """
     for sel in SELECTORS["app_ready"]:
         try:
             loc = page.locator(sel)
@@ -241,18 +245,21 @@ def is_logged_in(page: Page) -> bool:
                 return True
         except PWError:
             continue
-
-    url = (page.url or "").lower()
-    if any(marker in url for marker in config.SIGNIN_URL_MARKERS):
-        return False
-    try:
-        host = (urlparse(page.url or "").hostname or "").lower()
-    except Exception:
-        host = ""
-    if host in config.ALLOWED_HOSTS and "/notes" in url:
-        # URL alone is weak; require at least one app_ready attempt already failed.
-        return False
     return False
+
+
+def needs_signin(page: Page) -> bool:
+    """True when the page is a Zoom sign-in, OAuth, or SAML URL."""
+    return config.classify_auth_url(page.url or "") == "signin"
+
+
+def has_session(page: Page) -> bool:
+    """True when Zoom Docs is signed in, even if My Notes is not showing."""
+    if needs_signin(page):
+        return False
+    if is_logged_in(page):
+        return True
+    return config.classify_auth_url(page.url or "") == "app"
 
 
 def _note_id_from_url(url: str) -> str:
