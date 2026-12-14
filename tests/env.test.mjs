@@ -18,6 +18,20 @@ await esbuild.build({
 });
 const { buildEnv } = createRequire(import.meta.url)(out);
 
+const platOut = path.join(path.dirname(out), "platform.cjs");
+await esbuild.build({
+  entryPoints: ["src/platform.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  outfile: platOut,
+  logLevel: "silent",
+});
+const { playwrightInstallTargets } = createRequire(import.meta.url)(platOut);
+assert.deepEqual(playwrightInstallTargets("chrome"), ["chromium", "chrome"]);
+assert.deepEqual(playwrightInstallTargets("msedge"), ["chromium", "msedge"]);
+assert.deepEqual(playwrightInstallTargets(""), ["chromium"]);
+
 const settings = {
   syncRoot: "",
   pythonPath: "",

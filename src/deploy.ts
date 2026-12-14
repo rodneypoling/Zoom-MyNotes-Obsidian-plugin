@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import {
   defaultBrowserChannel,
+  playwrightInstallTargets,
   hostPlatform,
   platformLabel,
   schedulerLabel,
@@ -85,9 +86,14 @@ export function initialSteps(): DeployStep[] {
 }
 
 function summarizeResult(r: RunResult): string {
-  const out = (r.stdout || r.stderr || "").trim();
-  const tail = out.slice(-400);
-  return `exit=${r.code} ${tail}`.trim();
+  const combined = [r.stderr, r.stdout].filter(Boolean).join("\n").trim();
+  const line = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => /Error|Exception|Executable|failed|Traceback/i.test(l));
+  const tail = combined.slice(-240);
+  const detail = line && !tail.includes(line) ? `${line} ${tail}` : tail;
+  return `exit=${r.code} ${detail}`.trim();
 }
 
 function resolveVenvPython(root: string): string | null {
@@ -272,15 +278,12 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
       return steps;
     }
 
-    // Install the channel browser bits. chrome/msedge use installed apps when present;
-    // always ensure chromium as a fallback for macOS/Linux.
-    const installTargets =
-      channel === "msedge"
-        ? ["msedge"]
-        : channel === "chrome"
-          ? ["chrome", "chromium"]
-          : ["chromium"];
-    let lastCode = 0;
+    // chrome/msedge refer to an installed browser. Always install bundled
+    // Chromium too, and do not stop after the first success — otherwise a
+    // successful `playwright install chrome` skips Chromium and the fallback
+    // launch has no browser.
+    const installTargets = playwrightInstallTargets(channel);
+    const installNotes: string[] = [];
     for (const target of installTargets) {
       const ir = await runProcess({
         kind: "custom",
@@ -292,8 +295,7 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
         timeoutMs: 15 * 60 * 1000,
         onLine: log,
       });
-      lastCode = ir.code ?? 1;
-      if (ir.code === 0) break;
+      installNotes.push(`${target}=${ir.code ?? 1}`);
     }
     // Smoke-test launch with the configured channel; fall back to bundled Chromium.
     const smoke = await runProcess({
@@ -304,18 +306,24 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
       args: [
         "-c",
         "from playwright.sync_api import sync_playwright\n"
-        + "import os\n"
+        + "import os, sys\n"
         + "ch=(os.environ.get('ZOOM_BROWSER_CHANNEL') or '').strip()\n"
         + "p=sync_playwright().start()\n"
         + "try:\n"
-        + "  kw={'headless':True}\n"
-        + "  if ch: kw['channel']=ch\n"
-        + "  b=p.chromium.launch(**kw); b.close(); print('launch ok', ch or 'chromium')\n"
-        + "except Exception as e:\n"
-        + "  if ch:\n"
-        + "    b=p.chromium.launch(headless=True); b.close(); print('fallback chromium ok', type(e).__name__)\n"
-        + "  else:\n"
-        + "    raise\n"
+        + "  try:\n"
+        + "    kw={'headless':True}\n"
+        + "    if ch: kw['channel']=ch\n"
+        + "    b=p.chromium.launch(**kw); b.close(); print('launch ok', ch or 'chromium')\n"
+        + "  except Exception as e:\n"
+        + "    if not ch:\n"
+        + "      print('chromium launch failed:', type(e).__name__, e, file=sys.stderr)\n"
+        + "      raise\n"
+        + "    print('channel failed:', type(e).__name__, e, file=sys.stderr)\n"
+        + "    try:\n"
+        + "      b=p.chromium.launch(headless=True); b.close(); print('fallback chromium ok')\n"
+        + "    except Exception as e2:\n"
+        + "      print('fallback chromium failed:', type(e2).__name__, e2, file=sys.stderr)\n"
+        + "      raise\n"
         + "finally:\n"
         + "  p.stop()\n",
       ],
@@ -324,18 +332,25 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
       onLine: log,
     });
     if (smoke.code !== 0) {
+      const hint =
+        channel === "chrome"
+          ? "Google Chrome did not launch and bundled Chromium did not either. Install Google Chrome or re-run deploy."
+          : "Re-run deploy.";
       set(
         "playwright",
         "fail",
-        `Browser launch failed (channel=${channel || "chromium"}). ` +
-          `On macOS install Google Chrome, or re-run deploy. ${summarizeResult(smoke)}`
+        `Browser launch failed (channel=${channel || "chromium"}). ${hint} ${summarizeResult(smoke)}`
       );
       return steps;
     }
+    const smokeOut = (smoke.stdout || "").trim();
+    const usedFallback = /fallback chromium ok/.test(smokeOut);
     set(
       "playwright",
       "ok",
-      `${(smoke.stdout || "").trim() || "ok"}; install_exit=${lastCode} (${platformLabel()})`
+      usedFallback
+        ? `Google Chrome did not launch; bundled Chromium is ready. install ${installNotes.join(", ")} (${platformLabel()})`
+        : `${smokeOut || "ok"}; install ${installNotes.join(", ")} (${platformLabel()})`
     );
   } catch (e) {
     set("playwright", "fail", e instanceof Error ? e.message : String(e));

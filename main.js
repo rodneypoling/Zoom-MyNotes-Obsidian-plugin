@@ -52,6 +52,10 @@ function defaultBrowserChannel() {
   if (hostPlatform() === "darwin") return "chrome";
   return "";
 }
+function playwrightInstallTargets(channel) {
+  if (channel === "chrome" || channel === "msedge") return ["chromium", channel];
+  return ["chromium"];
+}
 function platformLabel() {
   switch (hostPlatform()) {
     case "win32":
@@ -3632,9 +3636,11 @@ function initialSteps() {
   ];
 }
 function summarizeResult(r) {
-  const out = (r.stdout || r.stderr || "").trim();
-  const tail2 = out.slice(-400);
-  return `exit=${r.code} ${tail2}`.trim();
+  const combined = [r.stderr, r.stdout].filter(Boolean).join("\n").trim();
+  const line = combined.split(/\r?\n/).map((l) => l.trim()).find((l) => /Error|Exception|Executable|failed|Traceback/i.test(l));
+  const tail2 = combined.slice(-240);
+  const detail = line && !tail2.includes(line) ? `${line} ${tail2}` : tail2;
+  return `exit=${r.code} ${detail}`.trim();
 }
 function resolveVenvPython(root) {
   for (const c of venvPythonCandidates(root)) {
@@ -3796,8 +3802,8 @@ ${pipFixHint(hostPlatform())}` : why
       set("playwright", "fail", summarizeResult(r));
       return steps;
     }
-    const installTargets = channel === "msedge" ? ["msedge"] : channel === "chrome" ? ["chrome", "chromium"] : ["chromium"];
-    let lastCode = 0;
+    const installTargets = playwrightInstallTargets(channel);
+    const installNotes = [];
     for (const target of installTargets) {
       const ir = await runProcess({
         kind: "custom",
@@ -3809,8 +3815,7 @@ ${pipFixHint(hostPlatform())}` : why
         timeoutMs: 15 * 60 * 1e3,
         onLine: log
       });
-      lastCode = ir.code ?? 1;
-      if (ir.code === 0) break;
+      installNotes.push(`${target}=${ir.code ?? 1}`);
     }
     const smoke = await runProcess({
       kind: "custom",
@@ -3819,24 +3824,27 @@ ${pipFixHint(hostPlatform())}` : why
       command: py,
       args: [
         "-c",
-        "from playwright.sync_api import sync_playwright\nimport os\nch=(os.environ.get('ZOOM_BROWSER_CHANNEL') or '').strip()\np=sync_playwright().start()\ntry:\n  kw={'headless':True}\n  if ch: kw['channel']=ch\n  b=p.chromium.launch(**kw); b.close(); print('launch ok', ch or 'chromium')\nexcept Exception as e:\n  if ch:\n    b=p.chromium.launch(headless=True); b.close(); print('fallback chromium ok', type(e).__name__)\n  else:\n    raise\nfinally:\n  p.stop()\n"
+        "from playwright.sync_api import sync_playwright\nimport os, sys\nch=(os.environ.get('ZOOM_BROWSER_CHANNEL') or '').strip()\np=sync_playwright().start()\ntry:\n  try:\n    kw={'headless':True}\n    if ch: kw['channel']=ch\n    b=p.chromium.launch(**kw); b.close(); print('launch ok', ch or 'chromium')\n  except Exception as e:\n    if not ch:\n      print('chromium launch failed:', type(e).__name__, e, file=sys.stderr)\n      raise\n    print('channel failed:', type(e).__name__, e, file=sys.stderr)\n    try:\n      b=p.chromium.launch(headless=True); b.close(); print('fallback chromium ok')\n    except Exception as e2:\n      print('fallback chromium failed:', type(e2).__name__, e2, file=sys.stderr)\n      raise\nfinally:\n  p.stop()\n"
       ],
       cwd: root,
       timeoutMs: 12e4,
       onLine: log
     });
     if (smoke.code !== 0) {
+      const hint = channel === "chrome" ? "Google Chrome did not launch and bundled Chromium did not either. Install Google Chrome or re-run deploy." : "Re-run deploy.";
       set(
         "playwright",
         "fail",
-        `Browser launch failed (channel=${channel || "chromium"}). On macOS install Google Chrome, or re-run deploy. ${summarizeResult(smoke)}`
+        `Browser launch failed (channel=${channel || "chromium"}). ${hint} ${summarizeResult(smoke)}`
       );
       return steps;
     }
+    const smokeOut = (smoke.stdout || "").trim();
+    const usedFallback = /fallback chromium ok/.test(smokeOut);
     set(
       "playwright",
       "ok",
-      `${(smoke.stdout || "").trim() || "ok"}; install_exit=${lastCode} (${platformLabel()})`
+      usedFallback ? `Google Chrome did not launch; bundled Chromium is ready. install ${installNotes.join(", ")} (${platformLabel()})` : `${smokeOut || "ok"}; install ${installNotes.join(", ")} (${platformLabel()})`
     );
   } catch (e) {
     set("playwright", "fail", e instanceof Error ? e.message : String(e));

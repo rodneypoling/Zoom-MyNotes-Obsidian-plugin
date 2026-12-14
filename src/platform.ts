@@ -18,6 +18,16 @@ export function defaultBrowserChannel(): string {
   return "";
 }
 
+/**
+ * Browsers `playwright install` must fetch for this channel.
+ * Chromium is always included: channel "chrome"/"msedge" uses an installed
+ * app and is not a substitute for the bundled browser sync falls back to.
+ */
+export function playwrightInstallTargets(channel: string): string[] {
+  if (channel === "chrome" || channel === "msedge") return ["chromium", channel];
+  return ["chromium"];
+}
+
 export function platformLabel(): string {
   switch (hostPlatform()) {
     case "win32":
