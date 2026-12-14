@@ -3,6 +3,7 @@ import * as http from "http";
 import * as https from "https";
 import * as path from "path";
 import { BACKEND_FILES } from "./backendBundle.generated";
+import { pythonMeetsMinimum } from "./venvHealth";
 import { hostPlatform, venvPythonCandidates } from "./platform";
 import { isFile, looksLikeSyncRoot, pathExists } from "./paths";
 import { runProcess } from "./runner";
@@ -73,17 +74,30 @@ async function tryPythonCmd(
       settings: emptySettings(),
       vaultPath: process.cwd(),
       command: cmd,
-      args: ["-c", "import sys; print(sys.executable)"],
+      args: [
+        "-c",
+        "import sys; print('%d.%d' % sys.version_info[:2]); print(sys.executable)",
+      ],
       cwd: process.cwd(),
       timeoutMs: 15_000,
       onLine: onLog ? (l) => onLog(l) : undefined,
     });
-    const line = (result.stdout || "")
+    const lines = (result.stdout || "")
       .trim()
       .split(/\r?\n/)
-      .filter(Boolean)
-      .pop();
-    if (result.code === 0 && line) return line;
+      .filter(Boolean);
+    if (result.code !== 0 || lines.length < 2) return null;
+    const version = lines[0];
+    const exe = lines[lines.length - 1];
+    // Playwright 1.65.2 requires Python >= 3.10. macOS's /usr/bin/python3 is
+    // often 3.9, and pip then says "No matching distribution found".
+    if (!pythonMeetsMinimum(version)) {
+      onLog?.(
+        `Skipping ${exe} (Python ${version}; Playwright needs Python 3.10+).`
+      );
+      return null;
+    }
+    return exe;
   } catch {
     /* next */
   }

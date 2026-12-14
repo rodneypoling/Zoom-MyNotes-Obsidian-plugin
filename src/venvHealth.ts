@@ -127,6 +127,36 @@ export function backupStamp(d: Date): string {
   );
 }
 
+/** Playwright 1.65.2 (backend/requirements.txt) requires Python >= 3.10. */
+export const MIN_PYTHON_MAJOR = 3;
+export const MIN_PYTHON_MINOR = 10;
+
+/** True for 3.10 and newer. Unparseable input is not new enough. */
+export function pythonMeetsMinimum(version: string): boolean {
+  const m = /^(\d+)\.(\d+)/.exec((version || "").trim());
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  if (major > MIN_PYTHON_MAJOR) return true;
+  return major === MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR;
+}
+
+/**
+ * `pip --version` looks like `pip 21.2.4 from /x/pip (python 3.9)`.
+ * Returns the `3.9` or null when the line has no Python version.
+ */
+export function pythonFromPipStdout(stdout: string): string | null {
+  const m = /\(python\s+(\d+\.\d+)/i.exec(stdout || "");
+  return m ? m[1] : null;
+}
+
+/** True only when pip's own version line names a Python older than 3.10. */
+export function pythonFromPipIsTooOld(stdout: string): boolean {
+  const version = pythonFromPipStdout(stdout);
+  if (!version) return false;
+  return !pythonMeetsMinimum(version);
+}
+
 /** OS-specific advice for a Python that cannot provide pip inside a venv. */
 export function pipFixHint(os: VenvOs): string {
   switch (os) {
@@ -138,8 +168,9 @@ export function pipFixHint(os: VenvOs): string {
       );
     case "darwin":
       return (
-        "Install Python from https://www.python.org/downloads/macos/ or with " +
-        "`brew install python` (both include pip), then run Deploy again."
+        "Install Python 3.10 or newer from https://www.python.org/downloads/macos/ " +
+        "or with `brew install python` (macOS's built-in python3 is often 3.9, " +
+        "which cannot install Playwright), then run Deploy again."
       );
     case "linux":
       return (
@@ -203,13 +234,23 @@ export async function ensureVenvPip(
   if (existing) {
     status("Checking pip in .venv…");
     const first = await probe(existing);
-    if (first.code === 0) {
+    if (first.code === 0 && !pythonFromPipIsTooOld(first.stdout)) {
       return {
         outcome: "ok",
         venvPython: existing,
         detail: `pip OK: ${first.stdout.trim().split(/\r?\n/)[0] ?? ""}`.trim(),
       };
     }
+    if (first.code === 0) {
+      const pyVer = pythonFromPipStdout(first.stdout) ?? "unknown";
+      log(
+        `Python ${pyVer} in .venv cannot install Playwright (needs ` +
+          `${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}+). Recreating .venv.`
+      );
+      status(
+        `Python ${pyVer} is too old for Playwright — recreating .venv…`
+      );
+    } else {
     log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
 
     status("pip missing in .venv — running ensurepip…");
@@ -233,6 +274,7 @@ export async function ensureVenvPip(
       log(`pip still missing after ensurepip (${tail(again)})`);
     } else {
       log(`ensurepip failed (${tail(ep) || `exit ${ep.code}`})`);
+    }
     }
   } else {
     log("No interpreter found in .venv; building a fresh one.");
@@ -311,6 +353,14 @@ export async function ensureVenvPip(
   }
 
   const up = await upgradePip(o, newPy, cwd);
+  const rebuilt = await probe(newPy);
+  if (pythonFromPipIsTooOld(rebuilt.stdout)) {
+    const pyVer = pythonFromPipStdout(rebuilt.stdout) ?? "unknown";
+    throw new VenvPipError(
+      `Playwright needs Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR} or newer, ` +
+        `but the rebuilt .venv is still Python ${pyVer}. ${pipFixHint(o.os)}${restore()}`
+    );
+  }
   return {
     outcome: "recreated",
     venvPython: newPy,
