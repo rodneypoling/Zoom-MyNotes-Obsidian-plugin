@@ -32,7 +32,8 @@ for (const rel of FILES) {
     console.error(`Missing backend file: ${rel}`);
     process.exit(1);
   }
-  bundle[rel] = fs.readFileSync(full, "utf8");
+  // Normalize CRLF so a Windows checkout matches the Linux CI bundle check.
+  bundle[rel] = fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n");
 }
 
 const body =

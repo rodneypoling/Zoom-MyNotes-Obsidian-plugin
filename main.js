@@ -2117,526 +2117,526 @@ def save_diagnostics(page: Page, label: str) -> Optional[Path]:
     except Exception:
         return None
 `,
-  "index_store.py": `"""Persistent index of downloaded transcripts, used for deduplication.\r
-\r
-The index is a single JSON file mapping a stable note id to a record. Both\r
-successfully downloaded notes and notes that have no transcript are recorded.\r
-Absent transcripts use a backoff schedule so they are rechecked later.\r
-\r
-Schema is additive: existing v1 records (no version field) remain readable.\r
-Corrupt indexes are quarantined and never silently replaced with an empty file.\r
-"""\r
-\r
-from __future__ import annotations\r
-\r
-import json\r
-import shutil\r
-from dataclasses import dataclass, field\r
-from datetime import datetime, timedelta, timezone\r
-from pathlib import Path\r
-from typing import Any, Dict, Iterable, List, Optional, Sequence\r
-\r
-STATUS_DOWNLOADED = "downloaded"\r
-STATUS_NO_TRANSCRIPT = "no_transcript"\r
-STATUS_MISSING_FILE = "missing_file"\r
-STATUS_RETRYABLE = "retryable"\r
-\r
-INDEX_VERSION = 2\r
-\r
-# Bumped whenever the saved note layout changes. Downloaded records below this\r
-# are re-queued once so they are regenerated with the newest layout (e.g. the\r
-# raw transcript appended at the bottom).\r
-CONTENT_VERSION = 2\r
-\r
-\r
-class IndexCorruptError(Exception):\r
-    """Raised when the on-disk index cannot be loaded safely."""\r
-\r
-\r
-def _now() -> datetime:\r
-    return datetime.now(timezone.utc).astimezone()\r
-\r
-\r
-def _now_iso() -> str:\r
-    return _now().isoformat(timespec="seconds")\r
-\r
-\r
-def _parse_iso(value: str) -> Optional[datetime]:\r
-    if not value:\r
-        return None\r
-    try:\r
-        return datetime.fromisoformat(value)\r
-    except ValueError:\r
-        return None\r
-\r
-\r
-@dataclass\r
-class IndexStore:\r
-    path: Path\r
-    _data: Dict[str, Any] = field(default_factory=dict)\r
-    backoff_hours: Sequence[int] = field(default_factory=lambda: (6, 24, 72, 168))\r
-\r
-    def __post_init__(self) -> None:\r
-        if not self._data:\r
-            self._data = self._empty()\r
-\r
-    @staticmethod\r
-    def _empty() -> Dict[str, Any]:\r
-        return {\r
-            "version": INDEX_VERSION,\r
-            "transcripts": {},\r
-            "scan": {},\r
-            "meta": {},\r
-        }\r
-\r
-    @classmethod\r
-    def load(cls, path: Path, *, backoff_hours: Sequence[int] = (6, 24, 72, 168)) -> "IndexStore":\r
-        store = cls(path=path, backoff_hours=tuple(backoff_hours))\r
-        if not path.exists():\r
-            return store\r
-        try:\r
-            raw = path.read_text(encoding="utf-8")\r
-            loaded = json.loads(raw)\r
-        except (json.JSONDecodeError, OSError, UnicodeError) as exc:\r
-            quarantine = path.with_name(\r
-                f"{path.name}.corrupt-{_now().strftime('%Y%m%d%H%M%S')}"\r
-            )\r
-            try:\r
-                shutil.copy2(path, quarantine)\r
-            except OSError:\r
-                quarantine = None\r
-            detail = f"quarantined to {quarantine}" if quarantine else "could not quarantine"\r
-            raise IndexCorruptError(f"Unreadable index at {path} ({detail}): {exc}") from exc\r
-\r
-        if not isinstance(loaded, dict) or not isinstance(loaded.get("transcripts"), dict):\r
-            quarantine = path.with_name(\r
-                f"{path.name}.corrupt-{_now().strftime('%Y%m%d%H%M%S')}"\r
-            )\r
-            try:\r
-                shutil.copy2(path, quarantine)\r
-            except OSError:\r
-                pass\r
-            raise IndexCorruptError(f"Malformed index structure at {path}")\r
-\r
-        # Preserve all existing fields; fill additive defaults.\r
-        store._data = loaded\r
-        store._data.setdefault("version", 1)\r
-        store._data.setdefault("scan", {})\r
-        store._data.setdefault("meta", {})\r
-        if not isinstance(store._data["scan"], dict):\r
-            store._data["scan"] = {}\r
-        if not isinstance(store._data["meta"], dict):\r
-            store._data["meta"] = {}\r
-        return store\r
-\r
-    @property\r
-    def transcripts(self) -> Dict[str, Any]:\r
-        return self._data["transcripts"]\r
-\r
-    def has(self, note_id: str) -> bool:\r
-        return self.resolve_id(note_id) is not None\r
-\r
-    def resolve_id(self, note_id: str) -> Optional[str]:\r
-        """Return the canonical key for note_id or one of its aliases."""\r
-        if note_id in self.transcripts:\r
-            return note_id\r
-        for key, rec in self.transcripts.items():\r
-            aliases = rec.get("aliases") or []\r
-            if isinstance(aliases, list) and note_id in aliases:\r
-                return key\r
-        return None\r
-\r
-    def get(self, note_id: str) -> Optional[Dict[str, Any]]:\r
-        key = self.resolve_id(note_id)\r
-        if key is None:\r
-            return None\r
-        return self.transcripts.get(key)\r
-\r
-    def requeue_false_absents(self) -> int:\r
-        """Re-open notes wrongly marked absent due to UI/menu selector misses."""\r
-        markers = (\r
-            "download menu item missing",\r
-            "copy page content",\r
-            "clipboard empty",\r
-            "menu items:",\r
-            "kebab not found",\r
-            "page options",\r
-            "download/click timeout",\r
-            "download timeout",\r
-            "locator.click",\r
-            "requeued for selector",\r
-        )\r
-        count = 0\r
-        for key, rec in list(self.transcripts.items()):\r
-            if rec.get("status") != STATUS_NO_TRANSCRIPT:\r
-                continue\r
-            err = str(rec.get("last_error") or "").lower()\r
-            if not any(m in err for m in markers):\r
-                # Also requeue absents with empty error (older runs).\r
-                if err.strip():\r
-                    continue\r
-            rec = dict(rec)\r
-            rec["status"] = STATUS_RETRYABLE\r
-            rec["next_retry"] = ""\r
-            rec["last_outcome"] = "requeued_false_absent"\r
-            rec["last_error"] = "requeued for selector refresh"\r
-            self.transcripts[key] = rec\r
-            count += 1\r
-        if count:\r
-            self.save()\r
-        return count\r
-\r
-    def requeue_pre_transcript(self) -> int:\r
-        """Re-queue downloaded notes saved before the transcript-append layout.\r
-\r
-        Records whose content_version is below CONTENT_VERSION are flipped to\r
-        retryable (due now) so they get re-opened once and regenerated with the\r
-        raw transcript appended. Reprocessing overwrites the same deterministic\r
-        filename, so no duplicate files are created.\r
-        """\r
-        count = 0\r
-        for key, rec in list(self.transcripts.items()):\r
-            if rec.get("status") != STATUS_DOWNLOADED:\r
-                continue\r
-            if int(rec.get("content_version") or 1) >= CONTENT_VERSION:\r
-                continue\r
-            rec = dict(rec)\r
-            rec["status"] = STATUS_RETRYABLE\r
-            rec["next_retry"] = ""\r
-            rec["last_outcome"] = "requeued_pre_transcript"\r
-            rec["last_error"] = "requeued to append raw transcript"\r
-            self.transcripts[key] = rec\r
-            count += 1\r
-        if count:\r
-            self.save()\r
-        return count\r
-\r
-    def should_process(self, note_id: str, *, now: datetime = None) -> bool:\r
-        """True if this note should be opened/checked on this run."""\r
-        now = now or _now()\r
-        rec = self.get(note_id)\r
-        if rec is None:\r
-            return True\r
-        status = rec.get("status")\r
-        if status == STATUS_DOWNLOADED:\r
-            file_rel = rec.get("file") or ""\r
-            if file_rel:\r
-                # Caller may still reconcile; treat as skip if marked downloaded.\r
-                return False\r
-            return True\r
-        if status == STATUS_MISSING_FILE:\r
-            return True\r
-        if status == STATUS_RETRYABLE:\r
-            return self._is_due(rec, now)\r
-        if status == STATUS_NO_TRANSCRIPT:\r
-            return self._is_due(rec, now)\r
-        return True\r
-\r
-    def _is_due(self, rec: Dict[str, Any], now: datetime) -> bool:\r
-        nxt = _parse_iso(str(rec.get("next_retry") or ""))\r
-        if nxt is None:\r
-            return True\r
-        # Compare timezone-aware when possible.\r
-        if nxt.tzinfo is None:\r
-            nxt = nxt.replace(tzinfo=now.tzinfo)\r
-        return now >= nxt\r
-\r
-    def _backoff_delta(self, attempts: int) -> timedelta:\r
-        hours = list(self.backoff_hours) or [6, 24, 72, 168]\r
-        idx = max(0, min(attempts - 1, len(hours) - 1))\r
-        if attempts <= 0:\r
-            idx = 0\r
-        return timedelta(hours=int(hours[idx]))\r
-\r
-    def add(\r
-        self,\r
-        note_id: str,\r
-        *,\r
-        title: str,\r
-        status: str,\r
-        source_url: str = "",\r
-        host: str = "",\r
-        meeting_date: str = "",\r
-        file: str = "",\r
-        aliases: Optional[Iterable[str]] = None,\r
-        size: Optional[int] = None,\r
-        sha256: str = "",\r
-        last_outcome: str = "",\r
-        last_error: str = "",\r
-        content_version: Optional[int] = None,\r
-        has_transcript: Optional[bool] = None,\r
-    ) -> None:\r
-        existing_key = self.resolve_id(note_id)\r
-        key = existing_key or note_id\r
-        prev = dict(self.transcripts.get(key) or {})\r
-\r
-        alias_set = set(prev.get("aliases") or [])\r
-        if aliases:\r
-            alias_set.update(a for a in aliases if a and a != key)\r
-        if existing_key and note_id != existing_key:\r
-            alias_set.add(note_id)\r
-        # If we previously knew this under another hash only, keep it.\r
-\r
-        attempts = int(prev.get("attempts") or 0)\r
-        if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):\r
-            attempts += 1\r
-        elif status == STATUS_DOWNLOADED:\r
-            attempts = int(prev.get("attempts") or 0)\r
-\r
-        now = _now()\r
-        next_retry = ""\r
-        if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):\r
-            next_retry = (now + self._backoff_delta(max(attempts, 1))).isoformat(timespec="seconds")\r
-\r
-        if file:\r
-            file_val = file\r
-        elif status == STATUS_DOWNLOADED:\r
-            file_val = prev.get("file") or ""\r
-        else:\r
-            file_val = ""\r
-\r
-        rec = {\r
-            "id": key,\r
-            "title": title or prev.get("title") or "",\r
-            "host": host if host != "" else prev.get("host") or "",\r
-            "meeting_date": meeting_date if meeting_date != "" else prev.get("meeting_date") or "",\r
-            "source_url": source_url if source_url != "" else prev.get("source_url") or "",\r
-            "status": status,\r
-            "file": file_val,\r
-            "recorded_at": prev.get("recorded_at") or _now_iso(),\r
-            "updated_at": _now_iso(),\r
-            "attempts": attempts,\r
-            "last_checked": _now_iso(),\r
-            "next_retry": next_retry,\r
-            "last_outcome": last_outcome or status,\r
-            "last_error": last_error,\r
-            "aliases": sorted(alias_set),\r
-        }\r
-        if size is not None:\r
-            rec["size"] = size\r
-        elif "size" in prev:\r
-            rec["size"] = prev["size"]\r
-        if sha256:\r
-            rec["sha256"] = sha256\r
-        elif prev.get("sha256"):\r
-            rec["sha256"] = prev["sha256"]\r
-\r
-        if content_version is not None:\r
-            rec["content_version"] = int(content_version)\r
-        elif "content_version" in prev:\r
-            rec["content_version"] = prev["content_version"]\r
-        if has_transcript is not None:\r
-            rec["has_transcript"] = bool(has_transcript)\r
-        elif "has_transcript" in prev:\r
-            rec["has_transcript"] = prev["has_transcript"]\r
-\r
-        if status == STATUS_DOWNLOADED:\r
-            rec["next_retry"] = ""\r
-            if file:\r
-                rec["file"] = file\r
-\r
-        self.transcripts[key] = rec\r
-        self.save()\r
-\r
-    def add_alias(self, canonical_id: str, alias: str) -> None:\r
-        if not alias or alias == canonical_id:\r
-            return\r
-        key = self.resolve_id(canonical_id) or canonical_id\r
-        rec = self.transcripts.get(key)\r
-        if not rec:\r
-            return\r
-        aliases = set(rec.get("aliases") or [])\r
-        aliases.add(alias)\r
-        rec["aliases"] = sorted(aliases)\r
-        self.save()\r
-\r
-    def mark_scan(self, **fields: Any) -> None:\r
-        scan = self._data.setdefault("scan", {})\r
-        if not isinstance(scan, dict):\r
-            scan = {}\r
-            self._data["scan"] = scan\r
-        scan.update(fields)\r
-        scan["updated_at"] = _now_iso()\r
-        self.save()\r
-\r
-    def save(self) -> None:\r
-        self.path.parent.mkdir(parents=True, exist_ok=True)\r
-        self._data["version"] = max(int(self._data.get("version") or 1), INDEX_VERSION)\r
-        # Rolling backup of previous good file.\r
-        if self.path.exists():\r
-            bak = self.path.with_suffix(self.path.suffix + ".bak")\r
-            try:\r
-                shutil.copy2(self.path, bak)\r
-            except OSError:\r
-                pass\r
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")\r
-        tmp.write_text(json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")\r
-        tmp.replace(self.path)\r
-\r
-    def reconcile_files(self, base_dir: Path) -> List[str]:\r
-        """Mark downloaded records whose files are missing/empty. Returns ids."""\r
-        changed: List[str] = []\r
-        for key, rec in list(self.transcripts.items()):\r
-            if rec.get("status") != STATUS_DOWNLOADED:\r
-                continue\r
-            rel = rec.get("file") or ""\r
-            if not rel:\r
-                rec["status"] = STATUS_MISSING_FILE\r
-                rec["next_retry"] = _now_iso()\r
-                rec["last_outcome"] = "missing_file"\r
-                rec["updated_at"] = _now_iso()\r
-                changed.append(key)\r
-                continue\r
-            path = (base_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel)\r
-            try:\r
-                ok = path.is_file() and path.stat().st_size > 0\r
-            except OSError:\r
-                ok = False\r
-            if not ok:\r
-                rec["status"] = STATUS_MISSING_FILE\r
-                rec["next_retry"] = _now_iso()\r
-                rec["last_outcome"] = "missing_file"\r
-                rec["updated_at"] = _now_iso()\r
-                changed.append(key)\r
-        if changed:\r
-            self.save()\r
-        return changed\r
-\r
-    def find_orphan_files(self, transcripts_dir: Path, base_dir: Path) -> List[str]:\r
-        """Return transcript paths on disk not referenced by any index record.\r
-\r
-        Walks month subfolders under transcripts_dir. Returns paths relative to\r
-        transcripts_dir when possible (e.g. '2026-07/foo.md'). Never deletes;\r
-        caller logs only.\r
-        """\r
-        if not transcripts_dir.is_dir():\r
-            return []\r
-        referenced: set[str] = set()\r
-        for rec in self.transcripts.values():\r
-            rel = rec.get("file") or ""\r
-            if not rel:\r
-                continue\r
-            try:\r
-                path = (base_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()\r
-                referenced.add(path.name.lower())\r
-            except OSError:\r
-                referenced.add(Path(rel).name.lower())\r
-        orphans: List[str] = []\r
-        root = transcripts_dir.resolve()\r
-        try:\r
-            for pattern in ("*.md", "*.txt"):\r
-                for path in transcripts_dir.rglob(pattern):\r
-                    if not path.is_file():\r
-                        continue\r
-                    if path.name.endswith(".part"):\r
-                        continue\r
-                    if path.name.lower() in referenced:\r
-                        continue\r
-                    try:\r
-                        orphans.append(str(path.resolve().relative_to(root)).replace("\\\\", "/"))\r
-                    except ValueError:\r
-                        orphans.append(path.name)\r
-        except OSError:\r
-            return []\r
-        return sorted(set(orphans))\r
-\r
-    def get_scan(self) -> Dict[str, Any]:\r
-        scan = self._data.get("scan") or {}\r
-        return scan if isinstance(scan, dict) else {}\r
-\r
-    def watermark_ids(self) -> List[str]:\r
-        scan = self.get_scan()\r
-        ids = scan.get("watermark_ids") or []\r
-        return [str(x) for x in ids] if isinstance(ids, list) else []\r
-\r
-    @property\r
-    def count(self) -> int:\r
-        return len(self.transcripts)\r
-\r
-    def status_counts(self) -> Dict[str, int]:\r
-        counts: Dict[str, int] = {}\r
-        for rec in self.transcripts.values():\r
-            st = str(rec.get("status") or "unknown")\r
-            counts[st] = counts.get(st, 0) + 1\r
-        return counts\r
+  "index_store.py": `"""Persistent index of downloaded transcripts, used for deduplication.
+
+The index is a single JSON file mapping a stable note id to a record. Both
+successfully downloaded notes and notes that have no transcript are recorded.
+Absent transcripts use a backoff schedule so they are rechecked later.
+
+Schema is additive: existing v1 records (no version field) remain readable.
+Corrupt indexes are quarantined and never silently replaced with an empty file.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+STATUS_DOWNLOADED = "downloaded"
+STATUS_NO_TRANSCRIPT = "no_transcript"
+STATUS_MISSING_FILE = "missing_file"
+STATUS_RETRYABLE = "retryable"
+
+INDEX_VERSION = 2
+
+# Bumped whenever the saved note layout changes. Downloaded records below this
+# are re-queued once so they are regenerated with the newest layout (e.g. the
+# raw transcript appended at the bottom).
+CONTENT_VERSION = 2
+
+
+class IndexCorruptError(Exception):
+    """Raised when the on-disk index cannot be loaded safely."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).astimezone()
+
+
+def _now_iso() -> str:
+    return _now().isoformat(timespec="seconds")
+
+
+def _parse_iso(value: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+@dataclass
+class IndexStore:
+    path: Path
+    _data: Dict[str, Any] = field(default_factory=dict)
+    backoff_hours: Sequence[int] = field(default_factory=lambda: (6, 24, 72, 168))
+
+    def __post_init__(self) -> None:
+        if not self._data:
+            self._data = self._empty()
+
+    @staticmethod
+    def _empty() -> Dict[str, Any]:
+        return {
+            "version": INDEX_VERSION,
+            "transcripts": {},
+            "scan": {},
+            "meta": {},
+        }
+
+    @classmethod
+    def load(cls, path: Path, *, backoff_hours: Sequence[int] = (6, 24, 72, 168)) -> "IndexStore":
+        store = cls(path=path, backoff_hours=tuple(backoff_hours))
+        if not path.exists():
+            return store
+        try:
+            raw = path.read_text(encoding="utf-8")
+            loaded = json.loads(raw)
+        except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+            quarantine = path.with_name(
+                f"{path.name}.corrupt-{_now().strftime('%Y%m%d%H%M%S')}"
+            )
+            try:
+                shutil.copy2(path, quarantine)
+            except OSError:
+                quarantine = None
+            detail = f"quarantined to {quarantine}" if quarantine else "could not quarantine"
+            raise IndexCorruptError(f"Unreadable index at {path} ({detail}): {exc}") from exc
+
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("transcripts"), dict):
+            quarantine = path.with_name(
+                f"{path.name}.corrupt-{_now().strftime('%Y%m%d%H%M%S')}"
+            )
+            try:
+                shutil.copy2(path, quarantine)
+            except OSError:
+                pass
+            raise IndexCorruptError(f"Malformed index structure at {path}")
+
+        # Preserve all existing fields; fill additive defaults.
+        store._data = loaded
+        store._data.setdefault("version", 1)
+        store._data.setdefault("scan", {})
+        store._data.setdefault("meta", {})
+        if not isinstance(store._data["scan"], dict):
+            store._data["scan"] = {}
+        if not isinstance(store._data["meta"], dict):
+            store._data["meta"] = {}
+        return store
+
+    @property
+    def transcripts(self) -> Dict[str, Any]:
+        return self._data["transcripts"]
+
+    def has(self, note_id: str) -> bool:
+        return self.resolve_id(note_id) is not None
+
+    def resolve_id(self, note_id: str) -> Optional[str]:
+        """Return the canonical key for note_id or one of its aliases."""
+        if note_id in self.transcripts:
+            return note_id
+        for key, rec in self.transcripts.items():
+            aliases = rec.get("aliases") or []
+            if isinstance(aliases, list) and note_id in aliases:
+                return key
+        return None
+
+    def get(self, note_id: str) -> Optional[Dict[str, Any]]:
+        key = self.resolve_id(note_id)
+        if key is None:
+            return None
+        return self.transcripts.get(key)
+
+    def requeue_false_absents(self) -> int:
+        """Re-open notes wrongly marked absent due to UI/menu selector misses."""
+        markers = (
+            "download menu item missing",
+            "copy page content",
+            "clipboard empty",
+            "menu items:",
+            "kebab not found",
+            "page options",
+            "download/click timeout",
+            "download timeout",
+            "locator.click",
+            "requeued for selector",
+        )
+        count = 0
+        for key, rec in list(self.transcripts.items()):
+            if rec.get("status") != STATUS_NO_TRANSCRIPT:
+                continue
+            err = str(rec.get("last_error") or "").lower()
+            if not any(m in err for m in markers):
+                # Also requeue absents with empty error (older runs).
+                if err.strip():
+                    continue
+            rec = dict(rec)
+            rec["status"] = STATUS_RETRYABLE
+            rec["next_retry"] = ""
+            rec["last_outcome"] = "requeued_false_absent"
+            rec["last_error"] = "requeued for selector refresh"
+            self.transcripts[key] = rec
+            count += 1
+        if count:
+            self.save()
+        return count
+
+    def requeue_pre_transcript(self) -> int:
+        """Re-queue downloaded notes saved before the transcript-append layout.
+
+        Records whose content_version is below CONTENT_VERSION are flipped to
+        retryable (due now) so they get re-opened once and regenerated with the
+        raw transcript appended. Reprocessing overwrites the same deterministic
+        filename, so no duplicate files are created.
+        """
+        count = 0
+        for key, rec in list(self.transcripts.items()):
+            if rec.get("status") != STATUS_DOWNLOADED:
+                continue
+            if int(rec.get("content_version") or 1) >= CONTENT_VERSION:
+                continue
+            rec = dict(rec)
+            rec["status"] = STATUS_RETRYABLE
+            rec["next_retry"] = ""
+            rec["last_outcome"] = "requeued_pre_transcript"
+            rec["last_error"] = "requeued to append raw transcript"
+            self.transcripts[key] = rec
+            count += 1
+        if count:
+            self.save()
+        return count
+
+    def should_process(self, note_id: str, *, now: datetime = None) -> bool:
+        """True if this note should be opened/checked on this run."""
+        now = now or _now()
+        rec = self.get(note_id)
+        if rec is None:
+            return True
+        status = rec.get("status")
+        if status == STATUS_DOWNLOADED:
+            file_rel = rec.get("file") or ""
+            if file_rel:
+                # Caller may still reconcile; treat as skip if marked downloaded.
+                return False
+            return True
+        if status == STATUS_MISSING_FILE:
+            return True
+        if status == STATUS_RETRYABLE:
+            return self._is_due(rec, now)
+        if status == STATUS_NO_TRANSCRIPT:
+            return self._is_due(rec, now)
+        return True
+
+    def _is_due(self, rec: Dict[str, Any], now: datetime) -> bool:
+        nxt = _parse_iso(str(rec.get("next_retry") or ""))
+        if nxt is None:
+            return True
+        # Compare timezone-aware when possible.
+        if nxt.tzinfo is None:
+            nxt = nxt.replace(tzinfo=now.tzinfo)
+        return now >= nxt
+
+    def _backoff_delta(self, attempts: int) -> timedelta:
+        hours = list(self.backoff_hours) or [6, 24, 72, 168]
+        idx = max(0, min(attempts - 1, len(hours) - 1))
+        if attempts <= 0:
+            idx = 0
+        return timedelta(hours=int(hours[idx]))
+
+    def add(
+        self,
+        note_id: str,
+        *,
+        title: str,
+        status: str,
+        source_url: str = "",
+        host: str = "",
+        meeting_date: str = "",
+        file: str = "",
+        aliases: Optional[Iterable[str]] = None,
+        size: Optional[int] = None,
+        sha256: str = "",
+        last_outcome: str = "",
+        last_error: str = "",
+        content_version: Optional[int] = None,
+        has_transcript: Optional[bool] = None,
+    ) -> None:
+        existing_key = self.resolve_id(note_id)
+        key = existing_key or note_id
+        prev = dict(self.transcripts.get(key) or {})
+
+        alias_set = set(prev.get("aliases") or [])
+        if aliases:
+            alias_set.update(a for a in aliases if a and a != key)
+        if existing_key and note_id != existing_key:
+            alias_set.add(note_id)
+        # If we previously knew this under another hash only, keep it.
+
+        attempts = int(prev.get("attempts") or 0)
+        if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):
+            attempts += 1
+        elif status == STATUS_DOWNLOADED:
+            attempts = int(prev.get("attempts") or 0)
+
+        now = _now()
+        next_retry = ""
+        if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):
+            next_retry = (now + self._backoff_delta(max(attempts, 1))).isoformat(timespec="seconds")
+
+        if file:
+            file_val = file
+        elif status == STATUS_DOWNLOADED:
+            file_val = prev.get("file") or ""
+        else:
+            file_val = ""
+
+        rec = {
+            "id": key,
+            "title": title or prev.get("title") or "",
+            "host": host if host != "" else prev.get("host") or "",
+            "meeting_date": meeting_date if meeting_date != "" else prev.get("meeting_date") or "",
+            "source_url": source_url if source_url != "" else prev.get("source_url") or "",
+            "status": status,
+            "file": file_val,
+            "recorded_at": prev.get("recorded_at") or _now_iso(),
+            "updated_at": _now_iso(),
+            "attempts": attempts,
+            "last_checked": _now_iso(),
+            "next_retry": next_retry,
+            "last_outcome": last_outcome or status,
+            "last_error": last_error,
+            "aliases": sorted(alias_set),
+        }
+        if size is not None:
+            rec["size"] = size
+        elif "size" in prev:
+            rec["size"] = prev["size"]
+        if sha256:
+            rec["sha256"] = sha256
+        elif prev.get("sha256"):
+            rec["sha256"] = prev["sha256"]
+
+        if content_version is not None:
+            rec["content_version"] = int(content_version)
+        elif "content_version" in prev:
+            rec["content_version"] = prev["content_version"]
+        if has_transcript is not None:
+            rec["has_transcript"] = bool(has_transcript)
+        elif "has_transcript" in prev:
+            rec["has_transcript"] = prev["has_transcript"]
+
+        if status == STATUS_DOWNLOADED:
+            rec["next_retry"] = ""
+            if file:
+                rec["file"] = file
+
+        self.transcripts[key] = rec
+        self.save()
+
+    def add_alias(self, canonical_id: str, alias: str) -> None:
+        if not alias or alias == canonical_id:
+            return
+        key = self.resolve_id(canonical_id) or canonical_id
+        rec = self.transcripts.get(key)
+        if not rec:
+            return
+        aliases = set(rec.get("aliases") or [])
+        aliases.add(alias)
+        rec["aliases"] = sorted(aliases)
+        self.save()
+
+    def mark_scan(self, **fields: Any) -> None:
+        scan = self._data.setdefault("scan", {})
+        if not isinstance(scan, dict):
+            scan = {}
+            self._data["scan"] = scan
+        scan.update(fields)
+        scan["updated_at"] = _now_iso()
+        self.save()
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._data["version"] = max(int(self._data.get("version") or 1), INDEX_VERSION)
+        # Rolling backup of previous good file.
+        if self.path.exists():
+            bak = self.path.with_suffix(self.path.suffix + ".bak")
+            try:
+                shutil.copy2(self.path, bak)
+            except OSError:
+                pass
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def reconcile_files(self, base_dir: Path) -> List[str]:
+        """Mark downloaded records whose files are missing/empty. Returns ids."""
+        changed: List[str] = []
+        for key, rec in list(self.transcripts.items()):
+            if rec.get("status") != STATUS_DOWNLOADED:
+                continue
+            rel = rec.get("file") or ""
+            if not rel:
+                rec["status"] = STATUS_MISSING_FILE
+                rec["next_retry"] = _now_iso()
+                rec["last_outcome"] = "missing_file"
+                rec["updated_at"] = _now_iso()
+                changed.append(key)
+                continue
+            path = (base_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel)
+            try:
+                ok = path.is_file() and path.stat().st_size > 0
+            except OSError:
+                ok = False
+            if not ok:
+                rec["status"] = STATUS_MISSING_FILE
+                rec["next_retry"] = _now_iso()
+                rec["last_outcome"] = "missing_file"
+                rec["updated_at"] = _now_iso()
+                changed.append(key)
+        if changed:
+            self.save()
+        return changed
+
+    def find_orphan_files(self, transcripts_dir: Path, base_dir: Path) -> List[str]:
+        """Return transcript paths on disk not referenced by any index record.
+
+        Walks month subfolders under transcripts_dir. Returns paths relative to
+        transcripts_dir when possible (e.g. '2026-07/foo.md'). Never deletes;
+        caller logs only.
+        """
+        if not transcripts_dir.is_dir():
+            return []
+        referenced: set[str] = set()
+        for rec in self.transcripts.values():
+            rel = rec.get("file") or ""
+            if not rel:
+                continue
+            try:
+                path = (base_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+                referenced.add(path.name.lower())
+            except OSError:
+                referenced.add(Path(rel).name.lower())
+        orphans: List[str] = []
+        root = transcripts_dir.resolve()
+        try:
+            for pattern in ("*.md", "*.txt"):
+                for path in transcripts_dir.rglob(pattern):
+                    if not path.is_file():
+                        continue
+                    if path.name.endswith(".part"):
+                        continue
+                    if path.name.lower() in referenced:
+                        continue
+                    try:
+                        orphans.append(str(path.resolve().relative_to(root)).replace("\\\\", "/"))
+                    except ValueError:
+                        orphans.append(path.name)
+        except OSError:
+            return []
+        return sorted(set(orphans))
+
+    def get_scan(self) -> Dict[str, Any]:
+        scan = self._data.get("scan") or {}
+        return scan if isinstance(scan, dict) else {}
+
+    def watermark_ids(self) -> List[str]:
+        scan = self.get_scan()
+        ids = scan.get("watermark_ids") or []
+        return [str(x) for x in ids] if isinstance(ids, list) else []
+
+    @property
+    def count(self) -> int:
+        return len(self.transcripts)
+
+    def status_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for rec in self.transcripts.values():
+            st = str(rec.get("status") or "unknown")
+            counts[st] = counts.get(st, 0) + 1
+        return counts
 `,
-  "lockfile.py": '"""Atomic process lock with ownership token and heartbeat.\r\n\r\nUses O_CREAT|O_EXCL so two processes cannot both create the lock. The lock\r\npayload stores a random token, PID, and heartbeat timestamp. Release only\r\nsucceeds when the token still matches. Stale locks are reclaimed only when the\r\nheartbeat is old AND the owning PID is not alive (or not the original process).\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport json\r\nimport os\r\nimport time\r\nimport uuid\r\nfrom dataclasses import dataclass\r\nfrom datetime import datetime, timezone\r\nfrom pathlib import Path\r\nfrom typing import Any, Dict, Optional  # noqa: F401 \u2014 Dict used in helpers\r\n\r\n\r\ndef _now_iso() -> str:\r\n    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")\r\n\r\n\r\ndef _pid_alive(pid: int) -> bool:\r\n    if pid <= 0:\r\n        return False\r\n    if os.name == "nt":\r\n        try:\r\n            import ctypes\r\n\r\n            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000\r\n            STILL_ACTIVE = 259\r\n            handle = ctypes.windll.kernel32.OpenProcess(\r\n                PROCESS_QUERY_LIMITED_INFORMATION, False, pid\r\n            )\r\n            if not handle:\r\n                return False\r\n            try:\r\n                exit_code = ctypes.c_ulong()\r\n                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:\r\n                    return False\r\n                return exit_code.value == STILL_ACTIVE\r\n            finally:\r\n                ctypes.windll.kernel32.CloseHandle(handle)\r\n        except Exception:\r\n            return False\r\n    # POSIX\r\n    try:\r\n        os.kill(pid, 0)\r\n    except ProcessLookupError:\r\n        return False\r\n    except PermissionError:\r\n        return True\r\n    except OSError:\r\n        return False\r\n    return True\r\n\r\n\r\n@dataclass\r\nclass LockHandle:\r\n    path: Path\r\n    token: str\r\n    pid: int\r\n\r\n    def heartbeat(self) -> None:\r\n        data = _read(self.path)\r\n        if not data or data.get("token") != self.token:\r\n            return\r\n        data["heartbeat_at"] = _now_iso()\r\n        data["heartbeat_epoch"] = time.time()\r\n        _write_replace(self.path, data)\r\n\r\n    def release(self) -> bool:\r\n        data = _read(self.path)\r\n        if not data:\r\n            return False\r\n        if data.get("token") != self.token:\r\n            return False\r\n        try:\r\n            self.path.unlink(missing_ok=True)\r\n            return True\r\n        except OSError:\r\n            return False\r\n\r\n\r\ndef _read(path: Path) -> Optional[Dict[str, Any]]:\r\n    try:\r\n        if not path.exists():\r\n            return None\r\n        raw = path.read_text(encoding="utf-8")\r\n        data = json.loads(raw)\r\n        return data if isinstance(data, dict) else None\r\n    except (OSError, json.JSONDecodeError, UnicodeError):\r\n        return None\r\n\r\n\r\ndef _write_replace(path: Path, data: Dict[str, Any]) -> None:\r\n    tmp = path.with_suffix(path.suffix + ".tmp")\r\n    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")\r\n    tmp.replace(path)\r\n\r\n\r\ndef acquire(path: Path, stale_minutes: float = 25.0) -> Optional[LockHandle]:\r\n    """Try to acquire the lock. Returns a handle or None if held by a healthy peer."""\r\n    path.parent.mkdir(parents=True, exist_ok=True)\r\n    token = uuid.uuid4().hex\r\n    pid = os.getpid()\r\n    payload = {\r\n        "token": token,\r\n        "pid": pid,\r\n        "started_at": _now_iso(),\r\n        "heartbeat_at": _now_iso(),\r\n        "heartbeat_epoch": time.time(),\r\n    }\r\n\r\n    # Fast path: exclusive create.\r\n    try:\r\n        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)\r\n        try:\r\n            os.write(fd, json.dumps(payload, indent=2).encode("utf-8"))\r\n        finally:\r\n            os.close(fd)\r\n        return LockHandle(path=path, token=token, pid=pid)\r\n    except FileExistsError:\r\n        pass\r\n    except OSError:\r\n        return None\r\n\r\n    existing = _read(path)\r\n    if existing is None:\r\n        # Unreadable or empty; try reclaim by unlink + recreate.\r\n        try:\r\n            path.unlink(missing_ok=True)\r\n        except OSError:\r\n            return None\r\n        return acquire(path, stale_minutes=stale_minutes)\r\n\r\n    # Legacy plain-PID lock (old format was just a pid string).\r\n    if "token" not in existing:\r\n        try:\r\n            age_min = (time.time() - path.stat().st_mtime) / 60.0\r\n        except OSError:\r\n            age_min = stale_minutes + 1\r\n        legacy_pid = None\r\n        try:\r\n            legacy_pid = int(path.read_text(encoding="utf-8").strip())\r\n        except Exception:\r\n            legacy_pid = existing.get("pid")\r\n        if age_min < stale_minutes and legacy_pid and _pid_alive(int(legacy_pid)):\r\n            return None\r\n        try:\r\n            path.unlink(missing_ok=True)\r\n        except OSError:\r\n            return None\r\n        return acquire(path, stale_minutes=stale_minutes)\r\n\r\n    owner_pid = int(existing.get("pid") or 0)\r\n    heartbeat_epoch = existing.get("heartbeat_epoch")\r\n    if isinstance(heartbeat_epoch, (int, float)):\r\n        stale = (time.time() - float(heartbeat_epoch)) > (stale_minutes * 60.0)\r\n    else:\r\n        try:\r\n            stale = (time.time() - path.stat().st_mtime) > (stale_minutes * 60.0)\r\n        except OSError:\r\n            stale = True\r\n\r\n    if not stale and _pid_alive(owner_pid):\r\n        return None\r\n\r\n    # Stale or dead owner: reclaim.\r\n    try:\r\n        path.unlink(missing_ok=True)\r\n    except OSError:\r\n        return None\r\n    return acquire(path, stale_minutes=stale_minutes)\r\n',
-  "procs.py": '"""Process helpers for Playwright browser lifecycle on Windows.\r\n\r\nHeadless Edge can hang on graceful close. Cleanup is scoped to a unique run\r\ntoken embedded in the browser launch user-data-dir / env so unrelated Edge or\r\nPlaywright sessions are never killed.\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport os\r\nimport subprocess\r\nimport threading\r\nfrom typing import Sequence\r\n\r\n_CREATE_NO_WINDOW = 0x08000000\r\n\r\n\r\ndef kill_process_tree(pid: int, timeout: float = 30.0) -> None:\r\n    """Force-kill a process and its descendants (Windows taskkill /F /T)."""\r\n    if not pid or pid <= 0:\r\n        return\r\n    try:\r\n        if os.name == "nt":\r\n            subprocess.run(\r\n                ["taskkill", "/PID", str(pid), "/T", "/F"],\r\n                capture_output=True,\r\n                timeout=timeout,\r\n                creationflags=_CREATE_NO_WINDOW,\r\n            )\r\n        else:\r\n            # Best-effort POSIX: kill process group if possible.\r\n            try:\r\n                os.killpg(pid, 9)\r\n            except Exception:\r\n                subprocess.run(["kill", "-9", str(pid)], capture_output=True, timeout=timeout)\r\n    except Exception:\r\n        pass\r\n\r\n\r\ndef kill_by_command_token(\r\n    token: str,\r\n    process_names: Sequence[str],\r\n    timeout: float = 40.0,\r\n) -> None:\r\n    """Force-kill processes whose command line contains `token`.\r\n\r\n    `token` must be unique to this run (e.g. a UUID path segment). Never pass a\r\n    generic Playwright signature alone.\r\n    """\r\n    if not token or len(token) < 8:\r\n        return\r\n    names = [n for n in process_names if n]\r\n    if not names:\r\n        return\r\n\r\n    if os.name == "nt":\r\n        name_clauses = " -or ".join(f"$_.Name -eq \'{n}\'" for n in names)\r\n        safe_token = token.replace("\'", "\'\'")\r\n        ps = (\r\n            f"Get-CimInstance Win32_Process | Where-Object {{ "\r\n            f"({name_clauses}) -and ($_.CommandLine -like \'*{safe_token}*\') "\r\n            f"}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force "\r\n            f"-ErrorAction SilentlyContinue }}"\r\n        )\r\n        try:\r\n            subprocess.run(\r\n                ["powershell", "-NoProfile", "-Command", ps],\r\n                capture_output=True,\r\n                timeout=timeout,\r\n                creationflags=_CREATE_NO_WINDOW,\r\n            )\r\n        except Exception:\r\n            pass\r\n        return\r\n\r\n    # macOS / Linux: pkill by token in the full command line (scoped).\r\n    try:\r\n        subprocess.run(\r\n            ["pkill", "-f", token],\r\n            capture_output=True,\r\n            timeout=timeout,\r\n        )\r\n    except Exception:\r\n        pass\r\n\r\n\r\ndef _bounded(fn, timeout: float, on_timeout=None) -> None:\r\n    """Run ``fn`` on the *calling* thread; fire ``on_timeout`` if it overruns.\r\n\r\n    Playwright\'s sync API is bound to the thread (greenlet) that started it, so\r\n    close()/stop() must not be called from a helper thread: there they raise\r\n    and the browser/driver is never shut down, which then breaks the next\r\n    ``sync_playwright().start()`` in this process (e.g. re-login). The watchdog\r\n    keeps the old hang protection: ``on_timeout`` (typically a scoped kill of\r\n    this run\'s browser processes) unblocks a hung close.\r\n    """\r\n    timer = None\r\n    if on_timeout is not None and timeout and timeout > 0:\r\n        timer = threading.Timer(timeout, on_timeout)\r\n        timer.daemon = True\r\n        timer.start()\r\n    try:\r\n        fn()\r\n    except Exception:\r\n        pass\r\n    finally:\r\n        if timer is not None:\r\n            timer.cancel()\r\n\r\n\r\ndef stop_playwright(playwright, timeout: float = 10.0, on_timeout=None) -> None:\r\n    """Stop the Playwright driver. Call after browsers are closed/killed."""\r\n    if playwright is None:\r\n        return\r\n    _bounded(playwright.stop, timeout, on_timeout)\r\n\r\n\r\ndef close_context(context, timeout: float = 5.0, on_timeout=None) -> None:\r\n    if context is None:\r\n        return\r\n    _bounded(context.close, timeout, on_timeout)\r\n\r\n\r\ndef close_browser(browser, timeout: float = 5.0, on_timeout=None) -> None:\r\n    if browser is None:\r\n        return\r\n    _bounded(browser.close, timeout, on_timeout)\r\n\r\n\r\nclass BrowserSession:\r\n    """Owns one Playwright driver + browser + context for a single run phase."""\r\n\r\n    def __init__(\r\n        self,\r\n        *,\r\n        headless: bool,\r\n        run_token: str,\r\n        process_names: Sequence[str],\r\n        launch_kwargs: dict,\r\n        new_context_fn,\r\n        use_saved_state: bool = True,\r\n    ):\r\n        self.headless = headless\r\n        self.run_token = run_token\r\n        self.process_names = list(process_names)\r\n        self._launch_kwargs = dict(launch_kwargs)\r\n        self._new_context_fn = new_context_fn\r\n        self.use_saved_state = use_saved_state\r\n        self.playwright = None\r\n        self.browser = None\r\n        self.context = None\r\n        self.page = None\r\n\r\n    def start(self):\r\n        from playwright.sync_api import sync_playwright\r\n\r\n        # Unique marker so cleanup only targets this session\'s processes.\r\n        # Playwright puts the user data dir on the command line for the channel.\r\n        os.environ["ZOOM_SYNC_RUN_TOKEN"] = self.run_token\r\n        self.playwright = sync_playwright().start()\r\n        kwargs = dict(self._launch_kwargs)\r\n        # args marker appears on the process command line for scoped kill.\r\n        args = list(kwargs.get("args") or [])\r\n        args.append(f"--zoom-sync-run-token={self.run_token}")\r\n        kwargs["args"] = args\r\n        try:\r\n            self.browser = self.playwright.chromium.launch(**kwargs)\r\n        except Exception:\r\n            # macOS without Chrome installed: fall back to bundled Chromium.\r\n            if kwargs.get("channel"):\r\n                fallback = dict(kwargs)\r\n                fallback.pop("channel", None)\r\n                self.browser = self.playwright.chromium.launch(**fallback)\r\n            else:\r\n                raise\r\n        self.context = self._new_context_fn(self.browser, use_saved_state=self.use_saved_state)\r\n        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()\r\n        return self\r\n\r\n    def _force_kill(self) -> None:\r\n        # Scoped force-kill for hung Edge/Chrome children from this run only.\r\n        kill_by_command_token(self.run_token, self.process_names, timeout=30.0)\r\n\r\n    def stop(self) -> None:\r\n        close_context(self.context, timeout=4.0, on_timeout=self._force_kill)\r\n        close_browser(self.browser, timeout=4.0, on_timeout=self._force_kill)\r\n        self._force_kill()\r\n        stop_playwright(self.playwright, timeout=8.0, on_timeout=self._force_kill)\r\n        self.page = None\r\n        self.context = None\r\n        self.browser = None\r\n        self.playwright = None\r\n',
-  "security.py": `"""Optional Windows ACL hardening for sensitive runtime paths."""\r
-\r
-from __future__ import annotations\r
-\r
-import logging\r
-import os\r
-import subprocess\r
-from pathlib import Path\r
-from typing import Iterable\r
-\r
-log = logging.getLogger("zoom_sync")\r
-\r
-_CREATE_NO_WINDOW = 0x08000000\r
-\r
-\r
-def apply_user_only_acls(paths: Iterable[Path]) -> None:\r
-    """Best-effort: restrict paths to current user, SYSTEM, and Administrators.\r
-\r
-    Failures are logged and ignored so sync still works in restricted environments.\r
-    """\r
-    if os.name != "nt":\r
-        return\r
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""\r
-    if not user:\r
-        return\r
-    for path in paths:\r
-        try:\r
-            if not path.exists():\r
-                continue\r
-            # Remove inheritance, then grant explicit rights.\r
-            commands = [\r
-                ["icacls", str(path), "/inheritance:r"],\r
-                [\r
-                    "icacls",\r
-                    str(path),\r
-                    "/grant:r",\r
-                    f"{user}:(OI)(CI)F",\r
-                    "SYSTEM:(OI)(CI)F",\r
-                    "Administrators:(OI)(CI)F",\r
-                ],\r
-            ]\r
-            # Files don't need (OI)(CI)\r
-            if path.is_file():\r
-                commands = [\r
-                    ["icacls", str(path), "/inheritance:r"],\r
-                    [\r
-                        "icacls",\r
-                        str(path),\r
-                        "/grant:r",\r
-                        f"{user}:F",\r
-                        "SYSTEM:F",\r
-                        "Administrators:F",\r
-                    ],\r
-                ]\r
-            for cmd in commands:\r
-                result = subprocess.run(\r
-                    cmd,\r
-                    capture_output=True,\r
-                    text=True,\r
-                    timeout=30,\r
-                    creationflags=_CREATE_NO_WINDOW,\r
-                )\r
-                if result.returncode != 0:\r
-                    log.warning(\r
-                        "ACL command failed for %s: %s",\r
-                        path,\r
-                        (result.stderr or result.stdout or "").strip()[:200],\r
-                    )\r
-                    break\r
-        except Exception as exc:  # noqa: BLE001\r
-            log.warning("Could not apply ACLs to %s: %s", path, exc)\r
+  "lockfile.py": '"""Atomic process lock with ownership token and heartbeat.\n\nUses O_CREAT|O_EXCL so two processes cannot both create the lock. The lock\npayload stores a random token, PID, and heartbeat timestamp. Release only\nsucceeds when the token still matches. Stale locks are reclaimed only when the\nheartbeat is old AND the owning PID is not alive (or not the original process).\n"""\n\nfrom __future__ import annotations\n\nimport json\nimport os\nimport time\nimport uuid\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\nfrom pathlib import Path\nfrom typing import Any, Dict, Optional  # noqa: F401 \u2014 Dict used in helpers\n\n\ndef _now_iso() -> str:\n    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")\n\n\ndef _pid_alive(pid: int) -> bool:\n    if pid <= 0:\n        return False\n    if os.name == "nt":\n        try:\n            import ctypes\n\n            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000\n            STILL_ACTIVE = 259\n            handle = ctypes.windll.kernel32.OpenProcess(\n                PROCESS_QUERY_LIMITED_INFORMATION, False, pid\n            )\n            if not handle:\n                return False\n            try:\n                exit_code = ctypes.c_ulong()\n                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:\n                    return False\n                return exit_code.value == STILL_ACTIVE\n            finally:\n                ctypes.windll.kernel32.CloseHandle(handle)\n        except Exception:\n            return False\n    # POSIX\n    try:\n        os.kill(pid, 0)\n    except ProcessLookupError:\n        return False\n    except PermissionError:\n        return True\n    except OSError:\n        return False\n    return True\n\n\n@dataclass\nclass LockHandle:\n    path: Path\n    token: str\n    pid: int\n\n    def heartbeat(self) -> None:\n        data = _read(self.path)\n        if not data or data.get("token") != self.token:\n            return\n        data["heartbeat_at"] = _now_iso()\n        data["heartbeat_epoch"] = time.time()\n        _write_replace(self.path, data)\n\n    def release(self) -> bool:\n        data = _read(self.path)\n        if not data:\n            return False\n        if data.get("token") != self.token:\n            return False\n        try:\n            self.path.unlink(missing_ok=True)\n            return True\n        except OSError:\n            return False\n\n\ndef _read(path: Path) -> Optional[Dict[str, Any]]:\n    try:\n        if not path.exists():\n            return None\n        raw = path.read_text(encoding="utf-8")\n        data = json.loads(raw)\n        return data if isinstance(data, dict) else None\n    except (OSError, json.JSONDecodeError, UnicodeError):\n        return None\n\n\ndef _write_replace(path: Path, data: Dict[str, Any]) -> None:\n    tmp = path.with_suffix(path.suffix + ".tmp")\n    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")\n    tmp.replace(path)\n\n\ndef acquire(path: Path, stale_minutes: float = 25.0) -> Optional[LockHandle]:\n    """Try to acquire the lock. Returns a handle or None if held by a healthy peer."""\n    path.parent.mkdir(parents=True, exist_ok=True)\n    token = uuid.uuid4().hex\n    pid = os.getpid()\n    payload = {\n        "token": token,\n        "pid": pid,\n        "started_at": _now_iso(),\n        "heartbeat_at": _now_iso(),\n        "heartbeat_epoch": time.time(),\n    }\n\n    # Fast path: exclusive create.\n    try:\n        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n        try:\n            os.write(fd, json.dumps(payload, indent=2).encode("utf-8"))\n        finally:\n            os.close(fd)\n        return LockHandle(path=path, token=token, pid=pid)\n    except FileExistsError:\n        pass\n    except OSError:\n        return None\n\n    existing = _read(path)\n    if existing is None:\n        # Unreadable or empty; try reclaim by unlink + recreate.\n        try:\n            path.unlink(missing_ok=True)\n        except OSError:\n            return None\n        return acquire(path, stale_minutes=stale_minutes)\n\n    # Legacy plain-PID lock (old format was just a pid string).\n    if "token" not in existing:\n        try:\n            age_min = (time.time() - path.stat().st_mtime) / 60.0\n        except OSError:\n            age_min = stale_minutes + 1\n        legacy_pid = None\n        try:\n            legacy_pid = int(path.read_text(encoding="utf-8").strip())\n        except Exception:\n            legacy_pid = existing.get("pid")\n        if age_min < stale_minutes and legacy_pid and _pid_alive(int(legacy_pid)):\n            return None\n        try:\n            path.unlink(missing_ok=True)\n        except OSError:\n            return None\n        return acquire(path, stale_minutes=stale_minutes)\n\n    owner_pid = int(existing.get("pid") or 0)\n    heartbeat_epoch = existing.get("heartbeat_epoch")\n    if isinstance(heartbeat_epoch, (int, float)):\n        stale = (time.time() - float(heartbeat_epoch)) > (stale_minutes * 60.0)\n    else:\n        try:\n            stale = (time.time() - path.stat().st_mtime) > (stale_minutes * 60.0)\n        except OSError:\n            stale = True\n\n    if not stale and _pid_alive(owner_pid):\n        return None\n\n    # Stale or dead owner: reclaim.\n    try:\n        path.unlink(missing_ok=True)\n    except OSError:\n        return None\n    return acquire(path, stale_minutes=stale_minutes)\n',
+  "procs.py": '"""Process helpers for Playwright browser lifecycle on Windows.\n\nHeadless Edge can hang on graceful close. Cleanup is scoped to a unique run\ntoken embedded in the browser launch user-data-dir / env so unrelated Edge or\nPlaywright sessions are never killed.\n"""\n\nfrom __future__ import annotations\n\nimport os\nimport subprocess\nimport threading\nfrom typing import Sequence\n\n_CREATE_NO_WINDOW = 0x08000000\n\n\ndef kill_process_tree(pid: int, timeout: float = 30.0) -> None:\n    """Force-kill a process and its descendants (Windows taskkill /F /T)."""\n    if not pid or pid <= 0:\n        return\n    try:\n        if os.name == "nt":\n            subprocess.run(\n                ["taskkill", "/PID", str(pid), "/T", "/F"],\n                capture_output=True,\n                timeout=timeout,\n                creationflags=_CREATE_NO_WINDOW,\n            )\n        else:\n            # Best-effort POSIX: kill process group if possible.\n            try:\n                os.killpg(pid, 9)\n            except Exception:\n                subprocess.run(["kill", "-9", str(pid)], capture_output=True, timeout=timeout)\n    except Exception:\n        pass\n\n\ndef kill_by_command_token(\n    token: str,\n    process_names: Sequence[str],\n    timeout: float = 40.0,\n) -> None:\n    """Force-kill processes whose command line contains `token`.\n\n    `token` must be unique to this run (e.g. a UUID path segment). Never pass a\n    generic Playwright signature alone.\n    """\n    if not token or len(token) < 8:\n        return\n    names = [n for n in process_names if n]\n    if not names:\n        return\n\n    if os.name == "nt":\n        name_clauses = " -or ".join(f"$_.Name -eq \'{n}\'" for n in names)\n        safe_token = token.replace("\'", "\'\'")\n        ps = (\n            f"Get-CimInstance Win32_Process | Where-Object {{ "\n            f"({name_clauses}) -and ($_.CommandLine -like \'*{safe_token}*\') "\n            f"}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force "\n            f"-ErrorAction SilentlyContinue }}"\n        )\n        try:\n            subprocess.run(\n                ["powershell", "-NoProfile", "-Command", ps],\n                capture_output=True,\n                timeout=timeout,\n                creationflags=_CREATE_NO_WINDOW,\n            )\n        except Exception:\n            pass\n        return\n\n    # macOS / Linux: pkill by token in the full command line (scoped).\n    try:\n        subprocess.run(\n            ["pkill", "-f", token],\n            capture_output=True,\n            timeout=timeout,\n        )\n    except Exception:\n        pass\n\n\ndef _bounded(fn, timeout: float, on_timeout=None) -> None:\n    """Run ``fn`` on the *calling* thread; fire ``on_timeout`` if it overruns.\n\n    Playwright\'s sync API is bound to the thread (greenlet) that started it, so\n    close()/stop() must not be called from a helper thread: there they raise\n    and the browser/driver is never shut down, which then breaks the next\n    ``sync_playwright().start()`` in this process (e.g. re-login). The watchdog\n    keeps the old hang protection: ``on_timeout`` (typically a scoped kill of\n    this run\'s browser processes) unblocks a hung close.\n    """\n    timer = None\n    if on_timeout is not None and timeout and timeout > 0:\n        timer = threading.Timer(timeout, on_timeout)\n        timer.daemon = True\n        timer.start()\n    try:\n        fn()\n    except Exception:\n        pass\n    finally:\n        if timer is not None:\n            timer.cancel()\n\n\ndef stop_playwright(playwright, timeout: float = 10.0, on_timeout=None) -> None:\n    """Stop the Playwright driver. Call after browsers are closed/killed."""\n    if playwright is None:\n        return\n    _bounded(playwright.stop, timeout, on_timeout)\n\n\ndef close_context(context, timeout: float = 5.0, on_timeout=None) -> None:\n    if context is None:\n        return\n    _bounded(context.close, timeout, on_timeout)\n\n\ndef close_browser(browser, timeout: float = 5.0, on_timeout=None) -> None:\n    if browser is None:\n        return\n    _bounded(browser.close, timeout, on_timeout)\n\n\nclass BrowserSession:\n    """Owns one Playwright driver + browser + context for a single run phase."""\n\n    def __init__(\n        self,\n        *,\n        headless: bool,\n        run_token: str,\n        process_names: Sequence[str],\n        launch_kwargs: dict,\n        new_context_fn,\n        use_saved_state: bool = True,\n    ):\n        self.headless = headless\n        self.run_token = run_token\n        self.process_names = list(process_names)\n        self._launch_kwargs = dict(launch_kwargs)\n        self._new_context_fn = new_context_fn\n        self.use_saved_state = use_saved_state\n        self.playwright = None\n        self.browser = None\n        self.context = None\n        self.page = None\n\n    def start(self):\n        from playwright.sync_api import sync_playwright\n\n        # Unique marker so cleanup only targets this session\'s processes.\n        # Playwright puts the user data dir on the command line for the channel.\n        os.environ["ZOOM_SYNC_RUN_TOKEN"] = self.run_token\n        self.playwright = sync_playwright().start()\n        kwargs = dict(self._launch_kwargs)\n        # args marker appears on the process command line for scoped kill.\n        args = list(kwargs.get("args") or [])\n        args.append(f"--zoom-sync-run-token={self.run_token}")\n        kwargs["args"] = args\n        try:\n            self.browser = self.playwright.chromium.launch(**kwargs)\n        except Exception:\n            # macOS without Chrome installed: fall back to bundled Chromium.\n            if kwargs.get("channel"):\n                fallback = dict(kwargs)\n                fallback.pop("channel", None)\n                self.browser = self.playwright.chromium.launch(**fallback)\n            else:\n                raise\n        self.context = self._new_context_fn(self.browser, use_saved_state=self.use_saved_state)\n        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()\n        return self\n\n    def _force_kill(self) -> None:\n        # Scoped force-kill for hung Edge/Chrome children from this run only.\n        kill_by_command_token(self.run_token, self.process_names, timeout=30.0)\n\n    def stop(self) -> None:\n        close_context(self.context, timeout=4.0, on_timeout=self._force_kill)\n        close_browser(self.browser, timeout=4.0, on_timeout=self._force_kill)\n        self._force_kill()\n        stop_playwright(self.playwright, timeout=8.0, on_timeout=self._force_kill)\n        self.page = None\n        self.context = None\n        self.browser = None\n        self.playwright = None\n',
+  "security.py": `"""Optional Windows ACL hardening for sensitive runtime paths."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+from pathlib import Path
+from typing import Iterable
+
+log = logging.getLogger("zoom_sync")
+
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def apply_user_only_acls(paths: Iterable[Path]) -> None:
+    """Best-effort: restrict paths to current user, SYSTEM, and Administrators.
+
+    Failures are logged and ignored so sync still works in restricted environments.
+    """
+    if os.name != "nt":
+        return
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    if not user:
+        return
+    for path in paths:
+        try:
+            if not path.exists():
+                continue
+            # Remove inheritance, then grant explicit rights.
+            commands = [
+                ["icacls", str(path), "/inheritance:r"],
+                [
+                    "icacls",
+                    str(path),
+                    "/grant:r",
+                    f"{user}:(OI)(CI)F",
+                    "SYSTEM:(OI)(CI)F",
+                    "Administrators:(OI)(CI)F",
+                ],
+            ]
+            # Files don't need (OI)(CI)
+            if path.is_file():
+                commands = [
+                    ["icacls", str(path), "/inheritance:r"],
+                    [
+                        "icacls",
+                        str(path),
+                        "/grant:r",
+                        f"{user}:F",
+                        "SYSTEM:F",
+                        "Administrators:F",
+                    ],
+                ]
+            for cmd in commands:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                if result.returncode != 0:
+                    log.warning(
+                        "ACL command failed for %s: %s",
+                        path,
+                        (result.stderr or result.stdout or "").strip()[:200],
+                    )
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not apply ACLs to %s: %s", path, exc)
 `,
-  "requirements.txt": "playwright==1.65.2\r\n",
-  "scripts/register-task.ps1": '# Register the Zoom Notes sync scheduled task (every 30 minutes, logged-on only).\r\n# Run from an elevated or same-user PowerShell session:\r\n#   powershell -NoProfile -File .\\scripts\\register-task.ps1\r\n\r\n$ErrorActionPreference = "Stop"\r\n\r\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\r\n# The Obsidian plugin (schedule.ts) generates the runner as run-sync.ps1.\r\n# Accept the legacy name run.ps1 as a fallback for older deployments.\r\n$RunPs1 = Join-Path $Root "run-sync.ps1"\r\nif (-not (Test-Path -LiteralPath $RunPs1)) {\r\n    $Legacy = Join-Path $Root "run.ps1"\r\n    if (Test-Path -LiteralPath $Legacy) {\r\n        $RunPs1 = $Legacy\r\n    } else {\r\n        throw "runner not found at $RunPs1 (or run.ps1)"\r\n    }\r\n}\r\n\r\n$TaskName = if ($env:ZOOM_TASK_NAME) { $env:ZOOM_TASK_NAME } else { "ZoomNotesSync" }\r\n$PsExe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe"\r\n$Arg = "-NoProfile -ExecutionPolicy Bypass -File `"$RunPs1`""\r\n\r\n$Action = New-ScheduledTaskAction -Execute $PsExe -Argument $Arg -WorkingDirectory $Root\r\n$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(1) `\r\n    -RepetitionInterval (New-TimeSpan -Minutes 30) `\r\n    -RepetitionDuration (New-TimeSpan -Days 3650)\r\n$Settings = New-ScheduledTaskSettingsSet `\r\n    -MultipleInstances IgnoreNew `\r\n    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `\r\n    -StartWhenAvailable `\r\n    -AllowStartIfOnBatteries `\r\n    -DontStopIfGoingOnBatteries\r\n# Interactive / logged-on user required for SSO re-auth UI.\r\n$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited\r\n\r\nRegister-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger `\r\n    -Settings $Settings -Principal $Principal -Force | Out-Null\r\n\r\nWrite-Host "Registered task \'$TaskName\'."\r\nWrite-Host "  Action: $PsExe $Arg"\r\nWrite-Host "  Manage: Get-ScheduledTask -TaskName $TaskName"\r\nWrite-Host "  Run now: Start-ScheduledTask -TaskName $TaskName"\r\nWrite-Host "  Remove: Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false"\r\n',
-  "scripts/check.ps1": '# Local quality gate: unit tests (+ ruff if installed).\r\n$ErrorActionPreference = "Stop"\r\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\r\nSet-Location -LiteralPath $Root\r\n\r\n$Py = Join-Path $Root ".venv\\Scripts\\python.exe"\r\nif (-not (Test-Path -LiteralPath $Py)) { $Py = "python" }\r\n\r\nWrite-Host "== pytest =="\r\n& $Py -m pytest\r\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\r\n\r\n$Ruff = Join-Path $Root ".venv\\Scripts\\ruff.exe"\r\nif (Test-Path -LiteralPath $Ruff) {\r\n    Write-Host "== ruff check =="\r\n    & $Ruff check .\r\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\r\n} else {\r\n    Write-Host "ruff not installed (optional): pip install ruff"\r\n}\r\n\r\nWrite-Host "OK"\r\nexit 0\r\n'
+  "requirements.txt": "playwright==1.65.2\n",
+  "scripts/register-task.ps1": '# Register the Zoom Notes sync scheduled task (every 30 minutes, logged-on only).\n# Run from an elevated or same-user PowerShell session:\n#   powershell -NoProfile -File .\\scripts\\register-task.ps1\n\n$ErrorActionPreference = "Stop"\n\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\n# The Obsidian plugin (schedule.ts) generates the runner as run-sync.ps1.\n# Accept the legacy name run.ps1 as a fallback for older deployments.\n$RunPs1 = Join-Path $Root "run-sync.ps1"\nif (-not (Test-Path -LiteralPath $RunPs1)) {\n    $Legacy = Join-Path $Root "run.ps1"\n    if (Test-Path -LiteralPath $Legacy) {\n        $RunPs1 = $Legacy\n    } else {\n        throw "runner not found at $RunPs1 (or run.ps1)"\n    }\n}\n\n$TaskName = if ($env:ZOOM_TASK_NAME) { $env:ZOOM_TASK_NAME } else { "ZoomNotesSync" }\n$PsExe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe"\n$Arg = "-NoProfile -ExecutionPolicy Bypass -File `"$RunPs1`""\n\n$Action = New-ScheduledTaskAction -Execute $PsExe -Argument $Arg -WorkingDirectory $Root\n$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(1) `\n    -RepetitionInterval (New-TimeSpan -Minutes 30) `\n    -RepetitionDuration (New-TimeSpan -Days 3650)\n$Settings = New-ScheduledTaskSettingsSet `\n    -MultipleInstances IgnoreNew `\n    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `\n    -StartWhenAvailable `\n    -AllowStartIfOnBatteries `\n    -DontStopIfGoingOnBatteries\n# Interactive / logged-on user required for SSO re-auth UI.\n$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited\n\nRegister-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger `\n    -Settings $Settings -Principal $Principal -Force | Out-Null\n\nWrite-Host "Registered task \'$TaskName\'."\nWrite-Host "  Action: $PsExe $Arg"\nWrite-Host "  Manage: Get-ScheduledTask -TaskName $TaskName"\nWrite-Host "  Run now: Start-ScheduledTask -TaskName $TaskName"\nWrite-Host "  Remove: Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false"\n',
+  "scripts/check.ps1": '# Local quality gate: unit tests (+ ruff if installed).\n$ErrorActionPreference = "Stop"\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\nSet-Location -LiteralPath $Root\n\n$Py = Join-Path $Root ".venv\\Scripts\\python.exe"\nif (-not (Test-Path -LiteralPath $Py)) { $Py = "python" }\n\nWrite-Host "== pytest =="\n& $Py -m pytest\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\n$Ruff = Join-Path $Root ".venv\\Scripts\\ruff.exe"\nif (Test-Path -LiteralPath $Ruff) {\n    Write-Host "== ruff check =="\n    & $Ruff check .\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n} else {\n    Write-Host "ruff not installed (optional): pip install ruff"\n}\n\nWrite-Host "OK"\nexit 0\n'
 };
 
 // src/runner.ts
