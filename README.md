@@ -19,6 +19,8 @@
 - **Sync now** / **Login** commands and a ribbon button
 - **Settings** — path to the Python sync repo, transcripts folder, headless browser mode, auto-sync interval
 - Sets `ZOOM_TRANSCRIPTS_DIR` to `<vault>/<output folder>` on every run so notes land in your vault
+- Reads notes from the My Notes site (`mynotes.zoom.us`) through its data API, using the signed-in browser session (since 1.8.0)
+- Each note is saved as Markdown with **YAML frontmatter** (`date`, `start`, `end`, `host`, `participants`, `invited_not_joined`, `participant_count`, `meeting_number`, `has_transcript`, `has_recording`, `zoom_note_id`, `zoom_url`), **Zoom tags as Obsidian tags** (`zoom/<tag>` plus `zoom-notes`), the note body, and a **speaker-attributed transcript** (`**Name** [hh:mm:ss]`)
 - Sets `ZOOM_BROWSER_CHANNEL` to `msedge` on Windows and `chromium` on macOS/Linux (overridable)
 
 The Python sync backend is **bundled inside the plugin**. Deploy wizard installs it automatically under your vault config folder — no separate clone or path setup.
@@ -138,7 +140,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Command | Action |
 | --- | --- |
 | Sync now | Run `sync.py` |
-| Full backfill sync (walk entire notes list) | Run `sync.py --backfill`: clicks the notes list's load-more control until the list ends and downloads every older note not yet saved (up to 100 per run) |
+| Full backfill sync (walk entire notes list) | Run `sync.py --backfill`: pages through your whole My Notes history via the API and saves every note not yet synced (up to 100 per run) |
 | Login (interactive SSO) | Run `login.py` (visible browser) |
 | Open deploy wizard | Full backend + vault setup |
 | Show latest sync log | Tail `logs/sync-*.log` from the sync repo |
@@ -168,6 +170,8 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | `ZOOM_MAX_LIST_ROWS` | `2000` | Safety ceiling on list rows scanned |
 | `ZOOM_LOAD_MORE_SELECTOR` | (built-in) | Selector for the list's load-more control, if auto-detection misses it |
 | `ZOOM_BACKFILL` | `0` | Same as `sync.py --backfill` |
+| `ZOOM_NOTES_URL` | `https://mynotes.zoom.us/home` | My Notes start page |
+| `ZOOM_LEGACY_UI` | `0` | `1` = use the pre-1.8 page scraper instead of the API (the scroll/load-more variables above apply only to it) |
 
 ## Privacy
 
@@ -187,6 +191,10 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | Linux: “Playwright does not support chromium on …” during deploy | Update the plugin and re-run the Deploy wizard (v1.7.0 pins Playwright 1.65.2, which supports Ubuntu 26.04) |
 | Older notes never sync (scan stops at the same count) | Run **Full backfill sync**. The log line "Clicked notes-list load-more control" confirms the list was expanded; if it never appears, set `ZOOM_LOAD_MORE_SELECTOR` to the arrow button's selector |
 | No notes in vault | Confirm **Transcripts folder** and that sync exited successfully (Show latest sync log) |
+| Log says “My Notes shell never appeared” at `docs.zoom.us/recent` | You are on a pre-1.8 build: Zoom moved My Notes to `mynotes.zoom.us`. Update to 1.8.0+ and re-run Deploy |
+| Login window stays open after a successful SSO sign-in | Fixed in 1.8.0 (the wait loop never saw the post-login navigation). Update and re-run Deploy |
+| macOS 12 Monterey: “Chrome did not launch and bundled Chromium did not either” | Playwright 1.65+ cannot run on macOS 12; 1.8.0 installs 1.64.1 there. Keep Google Chrome at 150 (the last Monterey release) |
+| macOS: `launchd-stderr.log` shows “Operation not permitted” | macOS blocks background jobs from reading `~/Documents`. Use **Auto-sync (minutes)** in settings instead, or grant `/bin/bash` Full Disk Access |
 
 ## Development
 

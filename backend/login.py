@@ -37,6 +37,21 @@ def _logged_in_page(context):
     return None
 
 
+def _pump(context, ms: int) -> None:
+    """Wait while letting Playwright process browser events.
+
+    The sync API only handles navigation/new-tab events during Playwright calls;
+    time.sleep() would leave page.url stuck on the SSO page forever.
+    """
+    for pg in list(context.pages):
+        try:
+            pg.wait_for_timeout(ms)
+            return
+        except PWError:
+            continue
+    time.sleep(ms / 1000)
+
+
 def interactive_login(wait_seconds: int = None) -> bool:
     """Open a visible browser, let the user sign in, and save the session.
 
@@ -106,7 +121,7 @@ def interactive_login(wait_seconds: int = None) -> bool:
                         pass
                 print(f"  [waiting] open tabs: {urls}", flush=True)
                 last_report = now
-            time.sleep(2)
+            _pump(context, 2000)
 
         logged_in = authed_page is not None
         if logged_in:

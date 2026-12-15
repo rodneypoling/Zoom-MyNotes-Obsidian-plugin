@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
 import * as https from "https";
+import * as os from "os";
 import * as path from "path";
 import { BACKEND_FILES } from "./backendBundle.generated";
 import { pythonIsSupported } from "./venvHealth";
@@ -18,13 +19,31 @@ export function defaultBackendRoot(
   return path.join(vaultPath, configDir, "zoom-mynotes-backend");
 }
 
+/**
+ * Playwright >=1.65 ships a Node driver built for macOS 13+; on macOS 12
+ * (Darwin 21) it crashes before any browser starts. Pin 1.64.1 there.
+ */
+export const MACOS12_PLAYWRIGHT = "playwright==1.64.1";
+
+export function bundledFileContent(
+  rel: string,
+  content: string,
+  platform: string = process.platform,
+  release: string = os.release()
+): string {
+  if (rel === "requirements.txt" && platform === "darwin" && parseInt(release, 10) < 22) {
+    return content.replace(/^playwright==.*$/m, MACOS12_PLAYWRIGHT);
+  }
+  return content;
+}
+
 export function writeBundledBackend(destRoot: string): string[] {
   const written: string[] = [];
   fs.mkdirSync(destRoot, { recursive: true });
   for (const [rel, content] of Object.entries(BACKEND_FILES)) {
     const full = path.join(destRoot, ...rel.split("/"));
     fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, content, "utf8");
+    fs.writeFileSync(full, bundledFileContent(rel, content), "utf8");
     written.push(rel);
   }
   return written;

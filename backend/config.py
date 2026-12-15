@@ -17,11 +17,12 @@ from urllib.parse import urlparse
 BASE_DIR = Path(__file__).resolve().parent
 
 # --- Target ---------------------------------------------------------------
-_DEFAULT_NOTES_URL = "https://docs.zoom.us/notes?from=client"
+# Zoom moved My Notes to its own site in late 2026 (docs.zoom.us/notes now redirects to /recent).
+_DEFAULT_NOTES_URL = "https://mynotes.zoom.us/home"
 NOTES_URL = os.environ.get("ZOOM_NOTES_URL", _DEFAULT_NOTES_URL)
 
 # Hostnames allowed for automated navigation (authenticated browser).
-_DEFAULT_ALLOWED_HOSTS = ("docs.zoom.us",)
+_DEFAULT_ALLOWED_HOSTS = ("mynotes.zoom.us", "docs.zoom.us")
 ALLOWED_HOSTS = tuple(
     h.strip().lower()
     for h in os.environ.get("ZOOM_ALLOWED_HOSTS", ",".join(_DEFAULT_ALLOWED_HOSTS)).split(",")
@@ -37,6 +38,7 @@ _APP_PATH_PREFIXES = (
     "/recent",
     "/notes",
     "/home",
+    "/allnotes",
     "/starred",
     "/shared",
     "/doc",

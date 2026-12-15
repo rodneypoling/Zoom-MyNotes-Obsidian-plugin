@@ -401,7 +401,7 @@ class ZoomSyncSettingTab extends PluginSettingTab {
           },
           {
             name: "Full backfill sync",
-            desc: "Walk the entire My Notes list (clicking load-more) and download every note not yet saved.",
+            desc: "Fetch your entire My Notes history (via the My Notes API) and save every note not yet synced.",
             action: () => {
               void this.plugin.commandSync(false, true);
             },
