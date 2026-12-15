@@ -1,12 +1,12 @@
 {
   "name": "zoom-mynotes-sync",
-  "version": "1.7.5",
+  "version": "1.8.0",
   "description": "Deploy and control Zoom Notes transcript sync from Obsidian",
   "main": "main.js",
   "scripts": {
     "dev": "node scripts/bundle-backend.mjs && node esbuild.config.mjs",
     "build": "node scripts/bundle-backend.mjs && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-    "test": "node tests/env.test.mjs && node tests/venv-health.test.mjs",
+    "test": "node tests/env.test.mjs && node tests/venv-health.test.mjs && node tests/provision.test.mjs",
     "test:integration": "node tests/venv-health.integration.test.mjs",
     "install-vault": "npm run build && node scripts/install-vault.mjs"
   },

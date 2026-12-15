@@ -43,6 +43,7 @@ import login as login_module
 import procs
 import security
 import zoom_notes
+import api_sync
 from index_store import (
     CONTENT_VERSION,
     STATUS_DOWNLOADED,
@@ -659,7 +660,10 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
         )
         session.start()
         session = ensure_authenticated(session)
-        code = process_notes(session.page, index, lock, stats)
+        if os.environ.get("ZOOM_LEGACY_UI") == "1":
+            code = process_notes(session.page, index, lock, stats)
+        else:
+            code = api_sync.process(session.page, index, lock, stats)
 
         try:
             if session.context is not None:

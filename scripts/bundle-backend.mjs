@@ -15,6 +15,7 @@ const FILES = [
   "sync.py",
   "login.py",
   "config.py",
+  "api_sync.py",
   "zoom_notes.py",
   "index_store.py",
   "lockfile.py",
