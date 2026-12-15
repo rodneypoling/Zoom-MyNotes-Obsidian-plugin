@@ -127,18 +127,34 @@ export function backupStamp(d: Date): string {
   );
 }
 
-/** Playwright 1.65.2 (backend/requirements.txt) requires Python >= 3.10. */
+/**
+ * Playwright 1.65.2 installs on >=3.10, but its driver fails to start on
+ * Python 3.14 (the sync API dies in out_of_process.py before any browser
+ * launches). Stay on 3.10–3.13; the portable runtime is 3.12.
+ */
 export const MIN_PYTHON_MAJOR = 3;
 export const MIN_PYTHON_MINOR = 10;
+export const MAX_PYTHON_MINOR = 13;
+
+function pythonParts(version: string): { major: number; minor: number } | null {
+  const m = /^(\d+)\.(\d+)/.exec((version || "").trim());
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]) };
+}
 
 /** True for 3.10 and newer. Unparseable input is not new enough. */
 export function pythonMeetsMinimum(version: string): boolean {
-  const m = /^(\d+)\.(\d+)/.exec((version || "").trim());
-  if (!m) return false;
-  const major = Number(m[1]);
-  const minor = Number(m[2]);
-  if (major > MIN_PYTHON_MAJOR) return true;
-  return major === MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR;
+  const parts = pythonParts(version);
+  if (!parts) return false;
+  if (parts.major > MIN_PYTHON_MAJOR) return true;
+  return parts.major === MIN_PYTHON_MAJOR && parts.minor >= MIN_PYTHON_MINOR;
+}
+
+/** True for Python 3.10 through 3.13, the range this Playwright build can drive. */
+export function pythonIsSupported(version: string): boolean {
+  const parts = pythonParts(version);
+  if (!parts || parts.major !== MIN_PYTHON_MAJOR) return false;
+  return parts.minor >= MIN_PYTHON_MINOR && parts.minor <= MAX_PYTHON_MINOR;
 }
 
 /**
@@ -150,11 +166,11 @@ export function pythonFromPipStdout(stdout: string): string | null {
   return m ? m[1] : null;
 }
 
-/** True only when pip's own version line names a Python older than 3.10. */
+/** True when pip's version line names a Python outside 3.10–3.13. */
 export function pythonFromPipIsTooOld(stdout: string): boolean {
   const version = pythonFromPipStdout(stdout);
   if (!version) return false;
-  return !pythonMeetsMinimum(version);
+  return !pythonIsSupported(version);
 }
 
 /** OS-specific advice for a Python that cannot provide pip inside a venv. */
@@ -244,11 +260,12 @@ export async function ensureVenvPip(
     if (first.code === 0) {
       const pyVer = pythonFromPipStdout(first.stdout) ?? "unknown";
       log(
-        `Python ${pyVer} in .venv cannot install Playwright (needs ` +
-          `${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}+). Recreating .venv.`
+        `Python ${pyVer} cannot run Playwright 1.65.2 ` +
+          `(need ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}–${MIN_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}). ` +
+          `Recreating .venv.`
       );
       status(
-        `Python ${pyVer} is too old for Playwright — recreating .venv…`
+        `Python ${pyVer} cannot run Playwright — recreating .venv…`
       );
     } else {
     log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
@@ -287,9 +304,15 @@ export async function ensureVenvPip(
   try {
     base = await o.getBasePython();
   } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const tls = /certificate|issuer|CERT_|SSL|TLS/i.test(msg);
     throw new VenvPipError(
-      `.venv has no working pip and no base Python was found to rebuild it ` +
-        `(${e instanceof Error ? e.message : String(e)}). ${pipFixHint(o.os)}`
+      tls
+        ? `Could not download a portable Python because TLS certificate ` +
+            `verification failed (${msg}). Install Python 3.10–3.13 and run ` +
+            `Deploy again. ${pipFixHint(o.os)}`
+        : `.venv has no working pip and no base Python was found to rebuild it ` +
+            `(${msg}). ${pipFixHint(o.os)}`
     );
   }
 
@@ -357,8 +380,9 @@ export async function ensureVenvPip(
   if (pythonFromPipIsTooOld(rebuilt.stdout)) {
     const pyVer = pythonFromPipStdout(rebuilt.stdout) ?? "unknown";
     throw new VenvPipError(
-      `Playwright needs Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR} or newer, ` +
-        `but the rebuilt .venv is still Python ${pyVer}. ${pipFixHint(o.os)}${restore()}`
+      `Playwright 1.65.2 needs Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}` +
+        `–${MIN_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}, but the rebuilt .venv is still ` +
+        `Python ${pyVer}. ${pipFixHint(o.os)}${restore()}`
     );
   }
   return {

@@ -28,6 +28,15 @@ export function playwrightInstallTargets(channel: string): string[] {
   return ["chromium"];
 }
 
+/**
+ * How Deploy fetches portable CPython. macOS tries Node first, then
+ * /usr/bin/curl so a corporate certificate in the Keychain still works
+ * when Node reports "unable to get local issuer certificate".
+ */
+export function portableDownloadPlan(platform: string): Array<"node" | "curl"> {
+  return platform === "darwin" ? ["node", "curl"] : ["node"];
+}
+
 export function platformLabel(): string {
   switch (hostPlatform()) {
     case "win32":

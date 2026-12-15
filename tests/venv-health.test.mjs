@@ -26,6 +26,7 @@ const {
   pipFixHint,
   VenvPipError,
   pythonMeetsMinimum,
+  pythonIsSupported,
   pythonFromPipStdout,
   pythonFromPipIsTooOld,
 } = createRequire(import.meta.url)(out);
@@ -107,13 +108,19 @@ await test("backup stamp is filesystem-safe and zero-padded", () => {
   assert.equal(backupStamp(new Date(2027, 0, 2, 3, 4, 5)), "20270102-030405");
 });
 
-await test("Python 3.9 is too old for Playwright; 3.10 is not", () => {
+await test("Playwright accepts Python 3.10–3.13 and rejects 3.9 and 3.14", () => {
   assert.equal(pythonMeetsMinimum("3.9"), false);
   assert.equal(pythonMeetsMinimum("3.9.6"), false);
   assert.equal(pythonMeetsMinimum("3.10"), true);
-  assert.equal(pythonMeetsMinimum("3.12.13"), true);
+  assert.equal(pythonMeetsMinimum("3.14"), true);
+  assert.equal(pythonIsSupported("3.9"), false);
+  assert.equal(pythonIsSupported("3.10"), true);
+  assert.equal(pythonIsSupported("3.12.13"), true);
+  assert.equal(pythonIsSupported("3.13"), true);
+  assert.equal(pythonIsSupported("3.14"), false);
   assert.equal(pythonFromPipStdout("pip 21.2.4 from /x/pip (python 3.9)\n"), "3.9");
   assert.equal(pythonFromPipIsTooOld("pip 21.2.4 from /x/pip (python 3.9)"), true);
+  assert.equal(pythonFromPipIsTooOld("pip 26.3.1 from /x/pip (python 3.14)"), true);
   assert.equal(pythonFromPipIsTooOld("pip 24.0 from /x/pip (python 3.12)"), false);
   assert.equal(pythonFromPipIsTooOld("pip 24.0"), false);
 });
@@ -348,6 +355,33 @@ await test("[darwin] Python 3.9 venv (pip 21.2.4) is recreated instead of instal
   assert.match(r.backupDir, /\.bak-/);
   assert.ok(calls.some((c) => isVenv(c.args)));
   assert.ok(!calls.some((c) => isEnsurepip(c.args)), "pip exists; do not ensurepip a 3.9 venv");
+});
+
+await test("[darwin] Python 3.14 venv is recreated; Playwright's driver does not start", async () => {
+  const root = ROOTS.darwin, venv = venvDirFor(root, "darwin"), py = `${venv}/bin/python3`;
+  const vfs = fakeFs("darwin", [py]);
+  let rebuilt = false;
+  const { run, calls } = mockRunner(({ command, args }) => {
+    if (isPipProbe(args)) {
+      return rebuilt
+        ? { code: 0, stdout: "pip 25.0 from /new (python 3.12)" }
+        : { code: 0, stdout: "pip 26.3.1 from /old (python 3.14)" };
+    }
+    if (isVenv(args)) {
+      assert.equal(command, BASE.darwin);
+      rebuilt = true;
+      vfs.files.add(py);
+      return { code: 0 };
+    }
+    if (isUpgrade(args)) return { code: 0 };
+    return { code: 99 };
+  });
+  const r = await ensureVenvPip({
+    root, os: "darwin", run, fs: vfs, now: FIXED_NOW,
+    getBasePython: async () => BASE.darwin,
+  });
+  assert.equal(r.outcome, "recreated");
+  assert.ok(calls.some((c) => isVenv(c.args)));
 });
 
 await test("no base python available: error, existing venv left in place", async () => {

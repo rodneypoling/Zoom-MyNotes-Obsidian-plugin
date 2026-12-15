@@ -27,10 +27,13 @@ await esbuild.build({
   outfile: platOut,
   logLevel: "silent",
 });
-const { playwrightInstallTargets } = createRequire(import.meta.url)(platOut);
+const { playwrightInstallTargets, portableDownloadPlan } = createRequire(import.meta.url)(platOut);
 assert.deepEqual(playwrightInstallTargets("chrome"), ["chromium", "chrome"]);
 assert.deepEqual(playwrightInstallTargets("msedge"), ["chromium", "msedge"]);
 assert.deepEqual(playwrightInstallTargets(""), ["chromium"]);
+assert.deepEqual(portableDownloadPlan("darwin"), ["node", "curl"]);
+assert.deepEqual(portableDownloadPlan("win32"), ["node"]);
+assert.deepEqual(portableDownloadPlan("linux"), ["node"]);
 
 const settings = {
   syncRoot: "",

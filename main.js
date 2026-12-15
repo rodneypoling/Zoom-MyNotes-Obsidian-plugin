@@ -56,6 +56,9 @@ function playwrightInstallTargets(channel) {
   if (channel === "chrome" || channel === "msedge") return ["chromium", channel];
   return ["chromium"];
 }
+function portableDownloadPlan(platform) {
+  return platform === "darwin" ? ["node", "curl"] : ["node"];
+}
 function platformLabel() {
   switch (hostPlatform()) {
     case "win32":
@@ -176,6 +179,7 @@ function readTail(filePath, maxBytes = 6e3) {
 }
 
 // src/provision.ts
+var import_child_process2 = require("child_process");
 var fs4 = __toESM(require("fs"));
 var http = __toESM(require("http"));
 var https = __toESM(require("https"));
@@ -2689,13 +2693,16 @@ function backupStamp(d) {
 }
 var MIN_PYTHON_MAJOR = 3;
 var MIN_PYTHON_MINOR = 10;
-function pythonMeetsMinimum(version) {
+var MAX_PYTHON_MINOR = 13;
+function pythonParts(version) {
   const m = /^(\d+)\.(\d+)/.exec((version || "").trim());
-  if (!m) return false;
-  const major = Number(m[1]);
-  const minor = Number(m[2]);
-  if (major > MIN_PYTHON_MAJOR) return true;
-  return major === MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR;
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]) };
+}
+function pythonIsSupported(version) {
+  const parts = pythonParts(version);
+  if (!parts || parts.major !== MIN_PYTHON_MAJOR) return false;
+  return parts.minor >= MIN_PYTHON_MINOR && parts.minor <= MAX_PYTHON_MINOR;
 }
 function pythonFromPipStdout(stdout) {
   const m = /\(python\s+(\d+\.\d+)/i.exec(stdout || "");
@@ -2704,7 +2711,7 @@ function pythonFromPipStdout(stdout) {
 function pythonFromPipIsTooOld(stdout) {
   const version = pythonFromPipStdout(stdout);
   if (!version) return false;
-  return !pythonMeetsMinimum(version);
+  return !pythonIsSupported(version);
 }
 function pipFixHint(os) {
   switch (os) {
@@ -2759,10 +2766,10 @@ async function ensureVenvPip(o) {
     if (first.code === 0) {
       const pyVer = pythonFromPipStdout(first.stdout) ?? "unknown";
       log(
-        `Python ${pyVer} in .venv cannot install Playwright (needs ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}+). Recreating .venv.`
+        `Python ${pyVer} cannot run Playwright 1.65.2 (need ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}\u2013${MIN_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}). Recreating .venv.`
       );
       status(
-        `Python ${pyVer} is too old for Playwright \u2014 recreating .venv\u2026`
+        `Python ${pyVer} cannot run Playwright \u2014 recreating .venv\u2026`
       );
     } else {
       log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
@@ -2796,8 +2803,10 @@ async function ensureVenvPip(o) {
   try {
     base = await o.getBasePython();
   } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const tls = /certificate|issuer|CERT_|SSL|TLS/i.test(msg);
     throw new VenvPipError(
-      `.venv has no working pip and no base Python was found to rebuild it (${e instanceof Error ? e.message : String(e)}). ${pipFixHint(o.os)}`
+      tls ? `Could not download a portable Python because TLS certificate verification failed (${msg}). Install Python 3.10\u20133.13 and run Deploy again. ${pipFixHint(o.os)}` : `.venv has no working pip and no base Python was found to rebuild it (${msg}). ${pipFixHint(o.os)}`
     );
   }
   let backupDir;
@@ -2851,7 +2860,7 @@ async function ensureVenvPip(o) {
   if (pythonFromPipIsTooOld(rebuilt.stdout)) {
     const pyVer = pythonFromPipStdout(rebuilt.stdout) ?? "unknown";
     throw new VenvPipError(
-      `Playwright needs Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR} or newer, but the rebuilt .venv is still Python ${pyVer}. ${pipFixHint(o.os)}${restore()}`
+      `Playwright 1.65.2 needs Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}\u2013${MIN_PYTHON_MAJOR}.${MAX_PYTHON_MINOR}, but the rebuilt .venv is still Python ${pyVer}. ${pipFixHint(o.os)}${restore()}`
     );
   }
   return {
@@ -3194,9 +3203,9 @@ async function tryPythonCmd(cmd, onLog) {
     if (result.code !== 0 || lines.length < 2) return null;
     const version = lines[0];
     const exe = lines[lines.length - 1];
-    if (!pythonMeetsMinimum(version)) {
+    if (!pythonIsSupported(version)) {
       onLog?.(
-        `Skipping ${exe} (Python ${version}; Playwright needs Python 3.10+).`
+        `Skipping ${exe} (Python ${version}; Playwright 1.65.2 needs Python 3.10\u20133.13).`
       );
       return null;
     }
@@ -3261,7 +3270,32 @@ function portablePythonAsset() {
   const url = `https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/${name}`;
   return { tag, name, url };
 }
-function downloadToFile(url, dest) {
+function curlBinary() {
+  if (hostPlatform() === "darwin" && fs4.existsSync("/usr/bin/curl")) {
+    return "/usr/bin/curl";
+  }
+  return hostPlatform() === "win32" ? "curl.exe" : "curl";
+}
+function downloadWithCurl(url, dest) {
+  fs4.mkdirSync(path5.dirname(dest), { recursive: true });
+  return new Promise((resolve3, reject) => {
+    const child = (0, import_child_process2.spawn)(
+      curlBinary(),
+      ["-fsSL", "--retry", "3", "--retry-delay", "1", "-o", dest, url],
+      { windowsHide: true }
+    );
+    let err = "";
+    child.stderr?.on("data", (chunk) => {
+      err += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve3();
+      else reject(new Error((err || `curl exit ${code}`).trim()));
+    });
+  });
+}
+function downloadWithNode(url, dest) {
   return new Promise((resolve3, reject) => {
     const maxRedirects = 5;
     const go = (current, left) => {
@@ -3288,6 +3322,39 @@ function downloadToFile(url, dest) {
     };
     go(url, maxRedirects);
   });
+}
+async function downloadToFile(url, dest, onLog) {
+  const plan = portableDownloadPlan(hostPlatform());
+  let nodeErr;
+  for (const method of plan) {
+    try {
+      if (method === "curl") {
+        onLog?.(
+          "Node could not download portable Python on macOS. Retrying with /usr/bin/curl\u2026"
+        );
+        await downloadWithCurl(url, dest);
+      } else {
+        await downloadWithNode(url, dest);
+      }
+      return;
+    } catch (e) {
+      try {
+        fs4.rmSync(dest, { force: true });
+      } catch {
+      }
+      if (method === "node") {
+        nodeErr = e;
+        continue;
+      }
+      const nodeMsg2 = nodeErr instanceof Error ? nodeErr.message : String(nodeErr);
+      const curlMsg = e instanceof Error ? e.message : String(e);
+      throw new Error(
+        `Could not download portable Python. node: ${nodeMsg2}. curl: ${curlMsg}`
+      );
+    }
+  }
+  const nodeMsg = nodeErr instanceof Error ? nodeErr.message : String(nodeErr);
+  throw new Error(nodeMsg || "Could not download portable Python");
 }
 async function extractTarGz(archive, destDir, settings, vaultPath, onLog) {
   fs4.mkdirSync(destDir, { recursive: true });
@@ -3332,7 +3399,7 @@ async function ensurePython(backendRoot, settings, vaultPath, onLog, opts = {}) 
   }
   onLog?.(`Downloading portable Python: ${asset.name}`);
   const archive = path5.join(backendRoot, ".cache", asset.name);
-  await downloadToFile(asset.url, archive);
+  await downloadToFile(asset.url, archive, onLog);
   onLog?.("Extracting portable Python\u2026");
   fs4.rmSync(portableRoot, { recursive: true, force: true });
   fs4.mkdirSync(portableRoot, { recursive: true });
@@ -3824,7 +3891,7 @@ ${pipFixHint(hostPlatform())}` : why
       command: py,
       args: [
         "-c",
-        "from playwright.sync_api import sync_playwright\nimport os, sys\nch=(os.environ.get('ZOOM_BROWSER_CHANNEL') or '').strip()\np=sync_playwright().start()\ntry:\n  try:\n    kw={'headless':True}\n    if ch: kw['channel']=ch\n    b=p.chromium.launch(**kw); b.close(); print('launch ok', ch or 'chromium')\n  except Exception as e:\n    if not ch:\n      print('chromium launch failed:', type(e).__name__, e, file=sys.stderr)\n      raise\n    print('channel failed:', type(e).__name__, e, file=sys.stderr)\n    try:\n      b=p.chromium.launch(headless=True); b.close(); print('fallback chromium ok')\n    except Exception as e2:\n      print('fallback chromium failed:', type(e2).__name__, e2, file=sys.stderr)\n      raise\nfinally:\n  p.stop()\n"
+        "from playwright.sync_api import sync_playwright\nimport os, sys\nch=(os.environ.get('ZOOM_BROWSER_CHANNEL') or '').strip()\ndef launch(channel):\n    p=sync_playwright().start()\n    try:\n        kw={'headless':True}\n        if channel: kw['channel']=channel\n        b=p.chromium.launch(**kw); b.close()\n    finally:\n        p.stop()\ntry:\n    launch(ch)\n    print('launch ok', ch or 'chromium')\nexcept Exception as e:\n    print('channel failed:', type(e).__name__, e, file=sys.stderr)\n    if not ch:\n        raise\n    try:\n        launch('')\n        print('fallback chromium ok')\n    except Exception as e2:\n        print('fallback chromium failed:', type(e2).__name__, e2, file=sys.stderr)\n        raise\n"
       ],
       cwd: root,
       timeoutMs: 12e4,

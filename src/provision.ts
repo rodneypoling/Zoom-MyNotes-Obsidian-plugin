@@ -1,10 +1,11 @@
+import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
 import * as https from "https";
 import * as path from "path";
 import { BACKEND_FILES } from "./backendBundle.generated";
-import { pythonMeetsMinimum } from "./venvHealth";
-import { hostPlatform, venvPythonCandidates } from "./platform";
+import { pythonIsSupported } from "./venvHealth";
+import { hostPlatform, portableDownloadPlan, venvPythonCandidates } from "./platform";
 import { isFile, looksLikeSyncRoot, pathExists } from "./paths";
 import { runProcess } from "./runner";
 import type { ZoomSyncSettings } from "./settings";
@@ -89,11 +90,11 @@ async function tryPythonCmd(
     if (result.code !== 0 || lines.length < 2) return null;
     const version = lines[0];
     const exe = lines[lines.length - 1];
-    // Playwright 1.65.2 requires Python >= 3.10. macOS's /usr/bin/python3 is
-    // often 3.9, and pip then says "No matching distribution found".
-    if (!pythonMeetsMinimum(version)) {
+    // Playwright 1.65.2 needs 3.10–3.13. macOS python3 may be 3.9 (no
+    // matching Playwright package) or 3.14 (driver dies before launch).
+    if (!pythonIsSupported(version)) {
       onLog?.(
-        `Skipping ${exe} (Python ${version}; Playwright needs Python 3.10+).`
+        `Skipping ${exe} (Python ${version}; Playwright 1.65.2 needs Python 3.10–3.13).`
       );
       return null;
     }
@@ -180,19 +181,44 @@ export function portablePythonAsset(): {
   return { tag, name, url };
 }
 
-function downloadToFile(url: string, dest: string): Promise<void> {
+function curlBinary(): string {
+  // Apple's curl uses the Keychain, so a corporate TLS inspection cert that
+  // Node's bundled CA list rejects is still trusted. Homebrew curl is often
+  // OpenSSL and would hit the same "unable to get local issuer certificate".
+  if (hostPlatform() === "darwin" && fs.existsSync("/usr/bin/curl")) {
+    return "/usr/bin/curl";
+  }
+  return hostPlatform() === "win32" ? "curl.exe" : "curl";
+}
+
+function downloadWithCurl(url: string, dest: string): Promise<void> {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      curlBinary(),
+      ["-fsSL", "--retry", "3", "--retry-delay", "1", "-o", dest, url],
+      { windowsHide: true }
+    );
+    let err = "";
+    child.stderr?.on("data", (chunk) => {
+      err += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error((err || `curl exit ${code}`).trim()));
+    });
+  });
+}
+
+function downloadWithNode(url: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const maxRedirects = 5;
     const go = (current: string, left: number) => {
       const lib = current.startsWith("http://") ? http : https;
       const req = lib.get(current, (res) => {
         const code = res.statusCode || 0;
-        if (
-          code >= 300 &&
-          code < 400 &&
-          res.headers.location &&
-          left > 0
-        ) {
+        if (code >= 300 && code < 400 && res.headers.location && left > 0) {
           res.resume();
           go(res.headers.location, left - 1);
           return;
@@ -212,6 +238,51 @@ function downloadToFile(url: string, dest: string): Promise<void> {
     };
     go(url, maxRedirects);
   });
+}
+
+/**
+ * Regular download uses Node. On macOS, a failure (typically
+ * "unable to get local issuer certificate" behind a corporate proxy)
+ * is retried with /usr/bin/curl, which trusts the Keychain.
+ */
+async function downloadToFile(
+  url: string,
+  dest: string,
+  onLog?: (s: string) => void
+): Promise<void> {
+  const plan = portableDownloadPlan(hostPlatform());
+  let nodeErr: unknown;
+  for (const method of plan) {
+    try {
+      if (method === "curl") {
+        onLog?.(
+          "Node could not download portable Python on macOS. " +
+            "Retrying with /usr/bin/curl…"
+        );
+        await downloadWithCurl(url, dest);
+      } else {
+        await downloadWithNode(url, dest);
+      }
+      return;
+    } catch (e) {
+      try {
+        fs.rmSync(dest, { force: true });
+      } catch {
+        /* partial file */
+      }
+      if (method === "node") {
+        nodeErr = e;
+        continue;
+      }
+      const nodeMsg = nodeErr instanceof Error ? nodeErr.message : String(nodeErr);
+      const curlMsg = e instanceof Error ? e.message : String(e);
+      throw new Error(
+        `Could not download portable Python. node: ${nodeMsg}. curl: ${curlMsg}`
+      );
+    }
+  }
+  const nodeMsg = nodeErr instanceof Error ? nodeErr.message : String(nodeErr);
+  throw new Error(nodeMsg || "Could not download portable Python");
 }
 
 async function extractTarGz(
@@ -290,7 +361,7 @@ export async function ensurePython(
 
   onLog?.(`Downloading portable Python: ${asset.name}`);
   const archive = path.join(backendRoot, ".cache", asset.name);
-  await downloadToFile(asset.url, archive);
+  await downloadToFile(asset.url, archive, onLog);
   onLog?.("Extracting portable Python…");
   // Clear previous extract
   fs.rmSync(portableRoot, { recursive: true, force: true });
