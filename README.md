@@ -1,6 +1,8 @@
 # Zoom MyNotes Sync
 
-**Obsidian desktop plugin** that deploys and controls a Python + Playwright backend to download Zoom AI Companion / My Notes transcripts into your vault.
+**Obsidian desktop plugin** that deploys and controls a Python backend to sync Zoom AI Companion / My Notes (summaries, participants, tags and speaker-attributed transcripts) into your vault.
+
+> **1.8.0: API-based sync.** The backend now reads notes from Zoom's **My Notes data API** (`mynotes.zoom.us`) using your signed-in browser session, instead of scraping the web page. Zoom's late-2026 move of My Notes to a new site broke the page scraper (0 notes found). The API also provides what scraping couldn't reliably get: real meeting dates, stable note IDs, participants, tags and speaker names. See [How it works](#how-it-works) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | | |
 | --- | --- |
@@ -21,9 +23,30 @@
 - Sets `ZOOM_TRANSCRIPTS_DIR` to `<vault>/<output folder>` on every run so notes land in your vault
 - Reads notes from the My Notes site (`mynotes.zoom.us`) through its data API, using the signed-in browser session (since 1.8.0)
 - Each note is saved as Markdown with **YAML frontmatter** (`date`, `start`, `end`, `host`, `participants`, `invited_not_joined`, `participant_count`, `meeting_number`, `has_transcript`, `has_recording`, `zoom_note_id`, `zoom_url`), **Zoom tags as Obsidian tags** (`zoom/<tag>` plus `zoom-notes`), the note body, and a **speaker-attributed transcript** (`**Name** [hh:mm:ss]`)
-- Sets `ZOOM_BROWSER_CHANNEL` to `msedge` on Windows and `chromium` on macOS/Linux (overridable)
+- Sets `ZOOM_BROWSER_CHANNEL` to `msedge` on Windows and `chrome` on macOS; Linux uses Playwright's bundled Chromium (overridable)
 
 The Python sync backend is **bundled inside the plugin**. Deploy wizard installs it automatically under your vault config folder — no separate clone or path setup.
+
+## How it works
+
+```
+Obsidian plugin ──► sync.py ──► headless browser, signed in to mynotes.zoom.us
+                                 │  (copies the web app's own auth headers)
+                                 ▼
+                    My Notes data API (read-only, called from inside the page)
+                      • notes list   + meeting, participants, tags
+                      • note body    → Markdown
+                      • transcript   → speaker-attributed Markdown
+                                 ▼
+                    <vault>/<output folder>/YYYY-MM/YYYY-MM-DD-<title>__z_<id>.md
+```
+
+- **The browser is still used to sign in.** Zoom sign-in usually goes through your organization's SSO (Okta, SAML), which needs a real browser and you. After that, a headless page keeps the session alive, and the sync borrows the credentials the My Notes app itself uses.
+- **The data comes from the API, not from the screen.** Earlier versions clicked through the notes list, opened each note's ⋮ menu and copied text via the clipboard. When Zoom moved and redesigned My Notes, that found nothing, couldn't tell dates, and mixed up meetings with the same title. The data API returns structured notes with permanent IDs, exact start and end times, participants, tags and per-speaker transcript lines, independent of page layout. It's also much faster (about 2 s per note).
+- **Read-only.** The sync only reads endpoints the My Notes site uses to display your own notes; it never edits, deletes or shares anything. Requests are spaced out and retried politely.
+- **Fallback.** These are Zoom's internal, undocumented endpoints and could change. If they do, `ZOOM_LEGACY_UI=1` switches back to the old page scraper until a fix ships.
+
+Details, including the endpoints, the update and recheck rules, and the design trade-offs, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -31,7 +54,8 @@ The Python sync backend is **bundled inside the plugin**. Deploy wizard installs
 - Network access on first deploy (downloads portable Python if needed, plus Playwright browser bits)
 - Browser:
   - **Windows:** Microsoft Edge preferred
-  - **macOS / Linux:** Chromium (installed by deploy)
+  - **macOS:** Google Chrome (on macOS 12 Monterey, Chrome 150, the last version for Monterey)
+  - **Linux:** Chromium (installed by deploy)
 
 ## Install in Obsidian
 
@@ -189,7 +213,7 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | macOS LaunchAgent failed | Check `~/Library/LaunchAgents/com.zoom-mynotes-sync.*.plist` and `logs/launchd-*.log` in the sync repo |
 | Linux cron failed | Ensure `crontab` is available; inspect `crontab -l` and `logs/cron-sync.log` |
 | Linux: “Playwright does not support chromium on …” during deploy | Update the plugin and re-run the Deploy wizard (v1.7.0 pins Playwright 1.65.2, which supports Ubuntu 26.04) |
-| Older notes never sync (scan stops at the same count) | Run **Full backfill sync**. The log line "Clicked notes-list load-more control" confirms the list was expanded; if it never appears, set `ZOOM_LOAD_MORE_SELECTOR` to the arrow button's selector |
+| Older notes never sync | Run **Full backfill sync**: it pages through the whole My Notes history via the API. (Legacy scraper only, `ZOOM_LEGACY_UI=1`: if the log never shows "Clicked notes-list load-more control", set `ZOOM_LOAD_MORE_SELECTOR`.) |
 | No notes in vault | Confirm **Transcripts folder** and that sync exited successfully (Show latest sync log) |
 | Log says “My Notes shell never appeared” at `docs.zoom.us/recent` | You are on a pre-1.8 build: Zoom moved My Notes to `mynotes.zoom.us`. Update to 1.8.0+ and re-run Deploy |
 | Login window stays open after a successful SSO sign-in | Fixed in 1.8.0 (the wait loop never saw the post-login navigation). Update and re-run Deploy |
@@ -217,6 +241,7 @@ npm run build    # production build
    ```
 
 5. Confirm the GitHub Release attaches `main.js`, `manifest.json`, and `styles.css`.
+6. Add the release notes to [CHANGELOG.md](CHANGELOG.md).
 
 Obsidian loads community installs **from GitHub release assets**, not from the git tree alone. The `manifest.json` at the repo root must match the latest release tag.
 
