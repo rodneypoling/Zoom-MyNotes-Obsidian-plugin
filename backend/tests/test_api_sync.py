@@ -93,8 +93,67 @@ def test_meta_and_frontmatter() -> None:
     assert dest.name.endswith("-Weekly_Sync__z_N1.md") and dest.parent.name == f"{meta['start']:%Y-%m}", dest
 
 
+def test_shared_notes() -> None:
+    import config
+    from index_store import IndexStore, STATUS_DOWNLOADED
+    from sync import RunStats
+
+    shared_page = {
+        "notesList": [
+            {"file": {"id": "S1", "title": "Breakout", "updatedInfo": {"time": "2026-01-03T00:00:00Z"},
+                      "owner": {"ownerName": "Owner"}},
+             "inviterInfo": {"user": {"displayName": "Alec"}},
+             "meeting": {"topic": "Breakout", "startTime": "1767323045000", "endTime": "1767326645000"}},
+            {"file": {"id": "N1", "title": "Mine, shared back"}, "meeting": {}},  # also in my_notes
+        ],
+        "nextPagingToken": "",
+    }
+
+    class FakeApi(api_sync.ZoomApi):
+        def connect(self):
+            pass
+
+        def get_json(self, path, params=None):
+            assert path == api_sync.SHARED_PATH, path
+            return shared_page
+
+        def iter_notes(self, max_pages):
+            yield {"notes": {"id": "N1", "title": "Mine"}, "meeting": {"startTime": "1767323045000"}}
+
+        def content(self, file_id):
+            return {}
+
+        def transcript(self, file_id):
+            if file_id == "S1":
+                raise api_sync.ApiError("HTTP 403 for transcript")
+            return {}
+
+    shared = list(FakeApi(None).iter_shared(1))
+    assert shared[0]["shared_by"] == "Alec" and shared[0]["notes"]["id"] == "S1", shared
+    assert shared[1]["shared_by"] == "", shared  # no inviter or owner given
+    meta = api_sync.note_meta(shared[0])
+    assert 'shared_by: "Alec"' in api_sync.render_note(meta, "Body", "")
+    assert "shared_by" not in api_sync.render_note(api_sync.note_meta({"notes": {"id": "X"}}), "", "")
+
+    real, config.INCLUDE_SHARED = api_sync.ZoomApi, True
+    api_sync.ZoomApi = FakeApi
+    try:
+        index = IndexStore.load(TMP / "data" / "shared-index.json")
+        stats = RunStats()
+        code = api_sync.process(None, index, None, stats)
+    finally:
+        api_sync.ZoomApi, config.INCLUDE_SHARED = real, False
+    assert code == 0 and stats.scanned == 2 and stats.downloaded == 2, (code, stats)
+    rec = index.get("z_S1")
+    assert rec["status"] == STATUS_DOWNLOADED and not rec["has_transcript"], rec
+    text = Path(rec["file"]).read_text(encoding="utf-8")
+    assert 'shared_by: "Alec"' in text and "has_transcript: false" in text, text
+    assert "shared_by" not in Path(index.get("z_N1")["file"]).read_text(encoding="utf-8")
+
+
 if __name__ == "__main__":
     test_blocks_to_markdown()
     test_transcript_grouping()
     test_meta_and_frontmatter()
+    test_shared_notes()
     print("api_sync converters: ok")

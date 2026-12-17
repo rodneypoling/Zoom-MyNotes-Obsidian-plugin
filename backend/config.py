@@ -213,6 +213,9 @@ BACKFILL = _env_bool("ZOOM_BACKFILL", False)
 # Max note open/download attempts per run (work budget, not visibility ceiling).
 MAX_ITEMS = _env_int("ZOOM_MAX_ITEMS", 100 if BACKFILL else 25, minimum=1, maximum=500)
 
+# Also sync notes other people shared with you (My Notes -> Shared with me).
+INCLUDE_SHARED = _env_bool("ZOOM_INCLUDE_SHARED", False)
+
 # Stop scanning after this many consecutive already-known notes once the list
 # end has been reached (or scroll produces no new rows).
 STOP_AFTER_KNOWN = _env_int(

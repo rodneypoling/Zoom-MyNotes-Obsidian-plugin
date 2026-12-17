@@ -147,6 +147,7 @@ export function buildEnv(
     ZOOM_TRANSCRIPTS_DIR: transcripts,
     ZOOM_HEADLESS: settings.headless ? "1" : "0",
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
+    ZOOM_INCLUDE_SHARED: settings.includeShared ? "1" : "0",
     PYTHONUNBUFFERED: "1",
   };
   // A user-supplied ZOOM_BROWSER_CHANNEL (forwarded above) wins; otherwise use the

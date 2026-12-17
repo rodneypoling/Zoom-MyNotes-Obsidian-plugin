@@ -42,6 +42,7 @@ export function writeLocalEnvFiles(
     `export ZOOM_TRANSCRIPTS_DIR=${shellQuotePosix(out)}\n` +
     `export ZOOM_HEADLESS=\${ZOOM_HEADLESS:-1}\n` +
     `export ZOOM_LOG_TITLES=\${ZOOM_LOG_TITLES:-0}\n` +
+    `export ZOOM_INCLUDE_SHARED=${settings.includeShared ? "1" : "0"}\n` +
     `export ZOOM_BROWSER_CHANNEL=\${ZOOM_BROWSER_CHANNEL:-${channel}}\n` +
     `export PYTHONUNBUFFERED=1\n`;
 
@@ -50,6 +51,7 @@ export function writeLocalEnvFiles(
     `$env:ZOOM_TRANSCRIPTS_DIR = ${shellQuotePowerShell(out)}\n` +
     `if (-not $env:ZOOM_HEADLESS) { $env:ZOOM_HEADLESS = '1' }\n` +
     `if (-not $env:ZOOM_LOG_TITLES) { $env:ZOOM_LOG_TITLES = '0' }\n` +
+    `$env:ZOOM_INCLUDE_SHARED = '${settings.includeShared ? "1" : "0"}'\n` +
     `if (-not $env:ZOOM_BROWSER_CHANNEL) { $env:ZOOM_BROWSER_CHANNEL = '${channel}' }\n` +
     `$env:PYTHONUNBUFFERED = '1'\n`;
 

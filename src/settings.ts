@@ -11,6 +11,8 @@ export interface ZoomSyncSettings {
   headless: boolean;
   /** Log meeting titles (ZOOM_LOG_TITLES). */
   logTitles: boolean;
+  /** Also sync notes in Zoom's "Shared with me" list (ZOOM_INCLUDE_SHARED). */
+  includeShared: boolean;
   /**
    * Background job name:
    * - Windows Task Scheduler task
@@ -33,6 +35,7 @@ export const DEFAULT_SETTINGS: ZoomSyncSettings = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  includeShared: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,

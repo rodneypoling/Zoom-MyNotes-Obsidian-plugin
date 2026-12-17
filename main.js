@@ -1011,7 +1011,7 @@ if __name__ == "__main__":
     sys.exit(run(worker=is_worker))
 `,
   "login.py": '"""Interactive login for Zoom Notes.\n\nRun this once (or whenever the session expires) to open a real browser window,\nlog in manually, and persist the authenticated session to `storage_state.json`.\n\n    python login.py\n\nIt is also imported by `sync.py` to drive the auto re-auth flow when a\nscheduled run detects an expired session.\n"""\n\nfrom __future__ import annotations\n\nimport sys\nimport time\nimport uuid\n\nfrom playwright.sync_api import Error as PWError\n\nimport config\nimport procs\nimport zoom_notes\n\n\ndef _logged_in_page(context):\n    """Return the first open tab that has a Zoom Docs session, else None.\n\n    Success is a signed-in docs page (including /recent), not only the My Notes\n    shell. The window can close as soon as sign-in finishes.\n    """\n    for pg in list(context.pages):\n        try:\n            if zoom_notes.has_session(pg):\n                return pg\n        except PWError:\n            continue\n    return None\n\n\ndef _pump(context, ms: int) -> None:\n    """Wait while letting Playwright process browser events.\n\n    The sync API only handles navigation/new-tab events during Playwright calls;\n    time.sleep() would leave page.url stuck on the SSO page forever.\n    """\n    for pg in list(context.pages):\n        try:\n            pg.wait_for_timeout(ms)\n            return\n        except PWError:\n            continue\n    time.sleep(ms / 1000)\n\n\ndef interactive_login(wait_seconds: int = None) -> bool:\n    """Open a visible browser, let the user sign in, and save the session.\n\n    Returns True if login succeeded and the session was saved. Owns its browser\n    lifecycle completely; callers must not hold another Playwright Edge session\n    open while this runs.\n    """\n    wait_seconds = wait_seconds if wait_seconds is not None else config.LOGIN_WAIT_SECONDS\n    config.ensure_dirs()\n    config.validate_config()\n\n    run_token = f"zoom-login-{uuid.uuid4().hex}"\n    session = procs.BrowserSession(\n        headless=False,\n        run_token=run_token,\n        process_names=config.browser_process_names(),\n        launch_kwargs=config.launch_kwargs(headless=False),\n        new_context_fn=config.new_context,\n        use_saved_state=True,\n    )\n\n    try:\n        session.start()\n        context = session.context\n        page = session.page\n\n        print(f"Opening {config.redact_url(config.NOTES_URL)} ...", flush=True)\n        try:\n            page.goto(config.NOTES_URL, wait_until="domcontentloaded")\n        except PWError as exc:\n            print(f"Initial navigation warning: {exc}", flush=True)\n\n        print("Please complete the sign-in in the browser window.", flush=True)\n        print(\n            f"Waiting up to {wait_seconds}s for Zoom Docs to finish signing in...",\n            flush=True,\n        )\n\n        # Let redirects settle before auth checks.\n        time.sleep(5)\n\n        deadline = time.time() + wait_seconds\n        authed_page = None\n        last_report = 0.0\n        while time.time() < deadline:\n            if not context.pages:\n                print("  [info] no tabs open; reopening notes page...", flush=True)\n                try:\n                    newp = context.new_page()\n                    newp.goto(config.NOTES_URL, wait_until="domcontentloaded")\n                except PWError as exc:\n                    print(f"  [info] reopen failed: {exc}", flush=True)\n                    time.sleep(2)\n                    continue\n\n            authed_page = _logged_in_page(context)\n            if authed_page is not None:\n                break\n\n            now = time.time()\n            if now - last_report > 10:\n                urls = []\n                for pg in list(context.pages):\n                    try:\n                        urls.append(config.redact_url(pg.url))\n                    except PWError:\n                        pass\n                print(f"  [waiting] open tabs: {urls}", flush=True)\n                last_report = now\n            _pump(context, 2000)\n\n        logged_in = authed_page is not None\n        if logged_in:\n            time.sleep(2)\n            try:\n                config.save_storage_state(context)\n                print(\n                    f"Login successful (url: {config.redact_url(authed_page.url)}). "\n                    f"Session saved to {config.STORAGE_STATE}",\n                    flush=True,\n                )\n            except PWError as exc:\n                logged_in = False\n                print(f"Session save failed: {exc}", flush=True)\n        else:\n            print("Timed out / no authenticated tab. Session NOT saved.", flush=True)\n\n        return logged_in\n    finally:\n        session.stop()\n\n\nif __name__ == "__main__":\n    try:\n        ok = interactive_login()\n    except Exception as exc:  # noqa: BLE001\n        print(f"Login failed: {exc}", flush=True)\n        ok = False\n    sys.exit(0 if ok else 1)\n',
-  "config.py": '"""Central configuration for the Zoom Notes transcript sync.\n\nAll tunables live here so the rest of the code stays declarative. Paths are\nresolved relative to this file so the scripts work regardless of the current\nworking directory (important when launched from Task Scheduler).\n"""\n\nfrom __future__ import annotations\n\nimport os\nimport re\nimport sys\nfrom pathlib import Path\nfrom typing import List\nfrom urllib.parse import urlparse\n\nBASE_DIR = Path(__file__).resolve().parent\n\n# --- Target ---------------------------------------------------------------\n# Zoom moved My Notes to its own site in late 2026 (docs.zoom.us/notes now redirects to /recent).\n_DEFAULT_NOTES_URL = "https://mynotes.zoom.us/home"\nNOTES_URL = os.environ.get("ZOOM_NOTES_URL", _DEFAULT_NOTES_URL)\n\n# Hostnames allowed for automated navigation (authenticated browser).\n_DEFAULT_ALLOWED_HOSTS = ("mynotes.zoom.us", "docs.zoom.us")\nALLOWED_HOSTS = tuple(\n    h.strip().lower()\n    for h in os.environ.get("ZOOM_ALLOWED_HOSTS", ",".join(_DEFAULT_ALLOWED_HOSTS)).split(",")\n    if h.strip()\n)\n\n# Substring that indicates we were bounced to a sign-in page (not logged in).\nSIGNIN_URL_MARKERS = ("/signin", "zoom.us/signin", "/oauth", "/saml")\n\n# Authenticated Zoom Docs routes. /notes often redirects here while the session\n# is still valid; this is not a sign-in page.\n_APP_PATH_PREFIXES = (\n    "/recent",\n    "/notes",\n    "/home",\n    "/allnotes",\n    "/starred",\n    "/shared",\n    "/doc",\n    "/document",\n)\n\n# --- Filesystem -----------------------------------------------------------\nSTORAGE_STATE = BASE_DIR / "storage_state.json"\nDATA_DIR = Path(os.environ.get("ZOOM_DATA_DIR", str(BASE_DIR / "data")))\n# Transcript destination (may live outside the repo, e.g. an Obsidian vault).\n# Override with ZOOM_TRANSCRIPTS_DIR. Index/backoff stay under DATA_DIR.\n_DEFAULT_TRANSCRIPTS_DIR = str(BASE_DIR / "mynotes")\nTRANSCRIPTS_DIR = Path(\n    os.environ.get("ZOOM_TRANSCRIPTS_DIR", _DEFAULT_TRANSCRIPTS_DIR)\n)\nINDEX_FILE = DATA_DIR / "index.json"\nLOGS_DIR = Path(os.environ.get("ZOOM_LOGS_DIR", str(BASE_DIR / "logs")))\nDIAGNOSTICS_DIR = LOGS_DIR / "diagnostics"\nLOCK_FILE = BASE_DIR / "sync.lock"\n\n# --- Browser --------------------------------------------------------------\n# Use an installed, IT-approved browser instead of Playwright\'s bundled\n# Chromium (which may be blocked by security policy). Valid channels:\n# "msedge", "chrome", "chrome-beta", "msedge-beta", etc. Set to "" (empty)\n# to fall back to Playwright\'s bundled Chromium (requires `playwright install`).\n# Prefer real desktop browsers: Edge (Windows), Chrome (macOS), Chromium (Linux).\nif os.name == "nt":\n    _DEFAULT_CHANNEL = "msedge"\nelif sys.platform == "darwin":\n    _DEFAULT_CHANNEL = "chrome"\nelse:\n    _DEFAULT_CHANNEL = ""\n# Empty env var must fall through to default (os.environ.get("", default) returns "").\n_raw_channel = os.environ.get("ZOOM_BROWSER_CHANNEL")\nBROWSER_CHANNEL = _DEFAULT_CHANNEL if _raw_channel is None or _raw_channel.strip() == "" else _raw_channel.strip()\n\n\ndef _env_bool(name: str, default: bool) -> bool:\n    raw = os.environ.get(name)\n    if raw is None:\n        return default\n    return raw.strip().lower() in ("1", "true", "t", "yes", "y", "on")\n\n\ndef _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:\n    raw = os.environ.get(name)\n    if raw is None or raw.strip() == "":\n        value = default\n    else:\n        try:\n            value = int(raw.strip())\n        except ValueError as exc:\n            raise ValueError(f"{name} must be an integer, got {raw!r}") from exc\n    if minimum is not None and value < minimum:\n        raise ValueError(f"{name} must be >= {minimum}, got {value}")\n    if maximum is not None and value > maximum:\n        raise ValueError(f"{name} must be <= {maximum}, got {value}")\n    return value\n\n\ndef launch_kwargs(headless: bool) -> dict:\n    """Build chromium.launch kwargs, honoring the configured browser channel."""\n    kwargs: dict = {"headless": headless}\n    if BROWSER_CHANNEL:\n        kwargs["channel"] = BROWSER_CHANNEL\n    args = [\n        "--disable-dev-shm-usage",\n        "--no-default-browser-check",\n        "--disable-blink-features=AutomationControlled",\n    ]\n    # macOS: avoid background throttling that stalls Zoom\u2019s SPA in automation.\n    if sys.platform == "darwin":\n        args.extend(\n            [\n                "--disable-background-timer-throttling",\n                "--disable-backgrounding-occluded-windows",\n                "--disable-renderer-backgrounding",\n            ]\n        )\n    kwargs["args"] = args\n    return kwargs\n\n\ndef new_context(browser, use_saved_state: bool = True):\n    """Create a non-persistent context, loading the saved session if present.\n\n    Non-persistent contexts use a throwaway profile, avoiding the profile-lock\n    problems that plague persistent contexts on Windows. The authenticated\n    session is carried via STORAGE_STATE instead.\n    """\n    # Note: downloads_path is only valid on launch_persistent_context, not new_context.\n    # File downloads are saved via page.expect_download() + download.save_as(...).\n    kwargs: dict = {\n        "accept_downloads": True,\n        "viewport": {"width": 1400, "height": 900},\n        "locale": "en-US",\n        # Required for Zoom "Copy page content" \u2192 clipboard workflow.\n        "permissions": ["clipboard-read", "clipboard-write"],\n    }\n    if use_saved_state and STORAGE_STATE.exists():\n        kwargs["storage_state"] = str(STORAGE_STATE)\n    ctx = browser.new_context(**kwargs)\n    ctx.set_default_navigation_timeout(NAV_TIMEOUT_MS)\n    ctx.set_default_timeout(ACTION_TIMEOUT_MS)\n    try:\n        ctx.grant_permissions(\n            ["clipboard-read", "clipboard-write"],\n            origin="https://docs.zoom.us",\n        )\n    except Exception:\n        pass\n    return ctx\n\n\ndef save_storage_state(context) -> None:\n    """Atomically persist the browser storage state."""\n    STORAGE_STATE.parent.mkdir(parents=True, exist_ok=True)\n    tmp = STORAGE_STATE.with_suffix(STORAGE_STATE.suffix + ".tmp")\n    bak = STORAGE_STATE.with_suffix(STORAGE_STATE.suffix + ".bak")\n    context.storage_state(path=str(tmp))\n    if STORAGE_STATE.exists():\n        try:\n            if bak.exists():\n                bak.unlink()\n            STORAGE_STATE.replace(bak)\n        except OSError:\n            pass\n    tmp.replace(STORAGE_STATE)\n\n\ndef validate_notes_url(url: str = None) -> str:\n    """Validate NOTES_URL is https and on an allowed Zoom host. Returns the URL."""\n    candidate = (url if url is not None else NOTES_URL).strip()\n    parsed = urlparse(candidate)\n    if parsed.scheme.lower() != "https":\n        raise ValueError(f"ZOOM_NOTES_URL must be https, got scheme={parsed.scheme!r}")\n    host = (parsed.hostname or "").lower()\n    if host not in ALLOWED_HOSTS:\n        raise ValueError(\n            f"ZOOM_NOTES_URL host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"\n        )\n    return candidate\n\n\ndef browser_process_names() -> List[str]:\n    """Process image names used by the configured channel (for scoped cleanup)."""\n    channel = (BROWSER_CHANNEL or "").lower()\n    if os.name == "nt":\n        if channel.startswith("msedge"):\n            return ["msedge.exe"]\n        if channel.startswith("chrome"):\n            return ["chrome.exe"]\n        return ["chrome.exe", "chromium.exe"]\n    # macOS / Linux process names (for pgrep/pkill token cleanup)\n    if channel.startswith("msedge") or channel.startswith("edge"):\n        return ["Microsoft Edge", "msedge"]\n    if channel.startswith("chrome"):\n        return ["Google Chrome", "chrome"]\n    return ["Chromium", "chrome", "chromium"]\n\n\n# --- Behaviour ------------------------------------------------------------\n# Run headless during scheduled syncs. Re-auth temporarily forces a headed\n# window regardless of this value.\nHEADLESS = _env_bool("ZOOM_HEADLESS", True)\n\n# Backfill mode (ZOOM_BACKFILL=1 or `sync.py --backfill`): walk the whole notes\n# list, clicking the list\'s load-more control, and raise the per-run budgets.\n# Explicit ZOOM_* values below still win over these backfill defaults.\nBACKFILL = _env_bool("ZOOM_BACKFILL", False)\n\n# Max note open/download attempts per run (work budget, not visibility ceiling).\nMAX_ITEMS = _env_int("ZOOM_MAX_ITEMS", 100 if BACKFILL else 25, minimum=1, maximum=500)\n\n# Stop scanning after this many consecutive already-known notes once the list\n# end has been reached (or scroll produces no new rows).\nSTOP_AFTER_KNOWN = _env_int(\n    "ZOOM_STOP_AFTER_KNOWN", 100 if BACKFILL else 3, minimum=1, maximum=100\n)\n\n# Max scroll / load-more steps while collecting/scanning the notes list.\nMAX_SCROLL_STEPS = _env_int(\n    "ZOOM_MAX_SCROLL_STEPS", 200 if BACKFILL else 30, minimum=0, maximum=500\n)\n\n# Hard ceiling on list rows read per scan (safety valve, not a page size).\nMAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)\n\n# Optional CSS/Playwright selector for the notes list\'s "load more" control,\n# tried before the built-in candidates (e.g. \'button[aria-label="Load more"]\').\nLOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()\n\n# Timeouts (milliseconds).\nNAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)\nACTION_TIMEOUT_MS = _env_int("ZOOM_ACTION_TIMEOUT_MS", 20000, minimum=1000)\nDOWNLOAD_TIMEOUT_MS = _env_int("ZOOM_DOWNLOAD_TIMEOUT_MS", 60000, minimum=1000)\n\n# How long (seconds) to wait for the human to finish logging in during the\n# interactive re-auth flow.\nLOGIN_WAIT_SECONDS = _env_int("ZOOM_LOGIN_WAIT_SECONDS", 300, minimum=30, maximum=3600)\n\n# Treat a lock file older than this many minutes (by heartbeat) as stale.\nLOCK_STALE_MINUTES = _env_int("ZOOM_LOCK_STALE_MINUTES", 25, minimum=1, maximum=240)\n\n# Log retention and privacy.\nLOG_RETENTION_DAYS = _env_int("ZOOM_LOG_RETENTION_DAYS", 30, minimum=1, maximum=3650)\nLOG_TITLES = _env_bool("ZOOM_LOG_TITLES", False)\nAPPLY_ACLS = _env_bool("ZOOM_APPLY_ACLS", True)\n# New downloads only: omit title from filename (date prefix + id only; existing untouched).\nPRIVACY_FILENAMES = _env_bool("ZOOM_PRIVACY_FILENAMES", False)\n# Require opened-note title to match before downloading (hard fail on clear mismatch).\nSTRICT_OPEN_VERIFY = _env_bool("ZOOM_STRICT_OPEN_VERIFY", True)\n# Run Playwright work in a child process so hung Edge can be killed as a tree.\nWORKER_ISOLATION = _env_bool("ZOOM_WORKER_ISOLATION", True)\n# Max seconds the parent waits for the browser worker (includes login wait headroom).\nWORKER_TIMEOUT_SECONDS = _env_int(\n    "ZOOM_WORKER_TIMEOUT_SECONDS", 3600 if BACKFILL else 1200, minimum=60, maximum=7200\n)\n\n# Absent-transcript backoff schedule in hours (comma-separated).\n_DEFAULT_BACKOFF_HOURS = "6,24,72,168"\n\n\ndef absent_backoff_hours() -> List[int]:\n    raw = os.environ.get("ZOOM_ABSENT_BACKOFF_HOURS", _DEFAULT_BACKOFF_HOURS)\n    hours: List[int] = []\n    for part in raw.split(","):\n        part = part.strip()\n        if not part:\n            continue\n        value = int(part)\n        if value < 1:\n            raise ValueError("ZOOM_ABSENT_BACKOFF_HOURS values must be >= 1")\n        hours.append(value)\n    if not hours:\n        hours = [6, 24, 72, 168]\n    return hours\n\n\ndef ensure_dirs() -> None:\n    """Create the runtime directories if they don\'t exist yet."""\n    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)\n    LOGS_DIR.mkdir(parents=True, exist_ok=True)\n    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)\n\n\ndef classify_auth_url(url: str) -> str:\n    """Classify a browser URL as ``signin``, ``app``, or ``other``.\n\n    ``app`` is an authenticated Zoom Docs route (for example ``/recent`` or\n    ``/notes``). It does not mean the My Notes list is on screen. ``signin``\n    means Zoom bounced the browser to a login, OAuth, or SAML page.\n    """\n    raw = url or ""\n    lower = raw.lower()\n    if any(marker in lower for marker in SIGNIN_URL_MARKERS):\n        return "signin"\n    try:\n        parsed = urlparse(raw)\n    except Exception:\n        return "other"\n    host = (parsed.hostname or "").lower()\n    if host not in ALLOWED_HOSTS:\n        return "other"\n    path = (parsed.path or "/").lower().rstrip("/") or "/"\n    for prefix in _APP_PATH_PREFIXES:\n        if path == prefix or path.startswith(prefix + "/"):\n            return "app"\n    return "other"\n\n\ndef redact_url(url: str) -> str:\n    """Strip query string and fragment from a URL for safe logging."""\n    if not url:\n        return ""\n    try:\n        parsed = urlparse(url)\n        host = parsed.netloc or ""\n        path = parsed.path or ""\n        return f"{parsed.scheme}://{host}{path}" if parsed.scheme else f"{host}{path}"\n    except Exception:\n        return re.sub(r"[?#].*$", "", url)\n\n\ndef note_label(note_id: str, title: str = "") -> str:\n    """Human-readable log label; titles are opt-in via ZOOM_LOG_TITLES."""\n    if LOG_TITLES and title:\n        return f"{note_id} ({title})"\n    return note_id\n\n\ndef validate_config() -> None:\n    """Validate configuration early; raise ValueError on bad values."""\n    validate_notes_url(NOTES_URL)\n    # Touch validated ints already parsed at import; re-check backoff.\n    absent_backoff_hours()\n    if not ALLOWED_HOSTS:\n        raise ValueError("ZOOM_ALLOWED_HOSTS must list at least one host")\n\n\ndef prune_old_logs(directory: Path = None, retention_days: int = None) -> int:\n    """Delete dated log files older than retention. Returns number removed."""\n    import time\n\n    directory = directory or LOGS_DIR\n    retention_days = LOG_RETENTION_DAYS if retention_days is None else retention_days\n    if not directory.exists():\n        return 0\n    cutoff = time.time() - (retention_days * 86400)\n    removed = 0\n    patterns = ("sync-*.log", "run-*.log")\n    for pattern in patterns:\n        for path in directory.glob(pattern):\n            try:\n                if path.is_file() and path.stat().st_mtime < cutoff:\n                    path.unlink(missing_ok=True)\n                    removed += 1\n            except OSError:\n                continue\n    # Cap diagnostics to newest 20 files.\n    try:\n        diags = sorted(\n            DIAGNOSTICS_DIR.glob("*"),\n            key=lambda p: p.stat().st_mtime if p.exists() else 0,\n            reverse=True,\n        )\n        for stale in diags[20:]:\n            try:\n                stale.unlink(missing_ok=True)\n            except OSError:\n                pass\n    except OSError:\n        pass\n    return removed\n',
+  "config.py": '"""Central configuration for the Zoom Notes transcript sync.\n\nAll tunables live here so the rest of the code stays declarative. Paths are\nresolved relative to this file so the scripts work regardless of the current\nworking directory (important when launched from Task Scheduler).\n"""\n\nfrom __future__ import annotations\n\nimport os\nimport re\nimport sys\nfrom pathlib import Path\nfrom typing import List\nfrom urllib.parse import urlparse\n\nBASE_DIR = Path(__file__).resolve().parent\n\n# --- Target ---------------------------------------------------------------\n# Zoom moved My Notes to its own site in late 2026 (docs.zoom.us/notes now redirects to /recent).\n_DEFAULT_NOTES_URL = "https://mynotes.zoom.us/home"\nNOTES_URL = os.environ.get("ZOOM_NOTES_URL", _DEFAULT_NOTES_URL)\n\n# Hostnames allowed for automated navigation (authenticated browser).\n_DEFAULT_ALLOWED_HOSTS = ("mynotes.zoom.us", "docs.zoom.us")\nALLOWED_HOSTS = tuple(\n    h.strip().lower()\n    for h in os.environ.get("ZOOM_ALLOWED_HOSTS", ",".join(_DEFAULT_ALLOWED_HOSTS)).split(",")\n    if h.strip()\n)\n\n# Substring that indicates we were bounced to a sign-in page (not logged in).\nSIGNIN_URL_MARKERS = ("/signin", "zoom.us/signin", "/oauth", "/saml")\n\n# Authenticated Zoom Docs routes. /notes often redirects here while the session\n# is still valid; this is not a sign-in page.\n_APP_PATH_PREFIXES = (\n    "/recent",\n    "/notes",\n    "/home",\n    "/allnotes",\n    "/starred",\n    "/shared",\n    "/doc",\n    "/document",\n)\n\n# --- Filesystem -----------------------------------------------------------\nSTORAGE_STATE = BASE_DIR / "storage_state.json"\nDATA_DIR = Path(os.environ.get("ZOOM_DATA_DIR", str(BASE_DIR / "data")))\n# Transcript destination (may live outside the repo, e.g. an Obsidian vault).\n# Override with ZOOM_TRANSCRIPTS_DIR. Index/backoff stay under DATA_DIR.\n_DEFAULT_TRANSCRIPTS_DIR = str(BASE_DIR / "mynotes")\nTRANSCRIPTS_DIR = Path(\n    os.environ.get("ZOOM_TRANSCRIPTS_DIR", _DEFAULT_TRANSCRIPTS_DIR)\n)\nINDEX_FILE = DATA_DIR / "index.json"\nLOGS_DIR = Path(os.environ.get("ZOOM_LOGS_DIR", str(BASE_DIR / "logs")))\nDIAGNOSTICS_DIR = LOGS_DIR / "diagnostics"\nLOCK_FILE = BASE_DIR / "sync.lock"\n\n# --- Browser --------------------------------------------------------------\n# Use an installed, IT-approved browser instead of Playwright\'s bundled\n# Chromium (which may be blocked by security policy). Valid channels:\n# "msedge", "chrome", "chrome-beta", "msedge-beta", etc. Set to "" (empty)\n# to fall back to Playwright\'s bundled Chromium (requires `playwright install`).\n# Prefer real desktop browsers: Edge (Windows), Chrome (macOS), Chromium (Linux).\nif os.name == "nt":\n    _DEFAULT_CHANNEL = "msedge"\nelif sys.platform == "darwin":\n    _DEFAULT_CHANNEL = "chrome"\nelse:\n    _DEFAULT_CHANNEL = ""\n# Empty env var must fall through to default (os.environ.get("", default) returns "").\n_raw_channel = os.environ.get("ZOOM_BROWSER_CHANNEL")\nBROWSER_CHANNEL = _DEFAULT_CHANNEL if _raw_channel is None or _raw_channel.strip() == "" else _raw_channel.strip()\n\n\ndef _env_bool(name: str, default: bool) -> bool:\n    raw = os.environ.get(name)\n    if raw is None:\n        return default\n    return raw.strip().lower() in ("1", "true", "t", "yes", "y", "on")\n\n\ndef _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:\n    raw = os.environ.get(name)\n    if raw is None or raw.strip() == "":\n        value = default\n    else:\n        try:\n            value = int(raw.strip())\n        except ValueError as exc:\n            raise ValueError(f"{name} must be an integer, got {raw!r}") from exc\n    if minimum is not None and value < minimum:\n        raise ValueError(f"{name} must be >= {minimum}, got {value}")\n    if maximum is not None and value > maximum:\n        raise ValueError(f"{name} must be <= {maximum}, got {value}")\n    return value\n\n\ndef launch_kwargs(headless: bool) -> dict:\n    """Build chromium.launch kwargs, honoring the configured browser channel."""\n    kwargs: dict = {"headless": headless}\n    if BROWSER_CHANNEL:\n        kwargs["channel"] = BROWSER_CHANNEL\n    args = [\n        "--disable-dev-shm-usage",\n        "--no-default-browser-check",\n        "--disable-blink-features=AutomationControlled",\n    ]\n    # macOS: avoid background throttling that stalls Zoom\u2019s SPA in automation.\n    if sys.platform == "darwin":\n        args.extend(\n            [\n                "--disable-background-timer-throttling",\n                "--disable-backgrounding-occluded-windows",\n                "--disable-renderer-backgrounding",\n            ]\n        )\n    kwargs["args"] = args\n    return kwargs\n\n\ndef new_context(browser, use_saved_state: bool = True):\n    """Create a non-persistent context, loading the saved session if present.\n\n    Non-persistent contexts use a throwaway profile, avoiding the profile-lock\n    problems that plague persistent contexts on Windows. The authenticated\n    session is carried via STORAGE_STATE instead.\n    """\n    # Note: downloads_path is only valid on launch_persistent_context, not new_context.\n    # File downloads are saved via page.expect_download() + download.save_as(...).\n    kwargs: dict = {\n        "accept_downloads": True,\n        "viewport": {"width": 1400, "height": 900},\n        "locale": "en-US",\n        # Required for Zoom "Copy page content" \u2192 clipboard workflow.\n        "permissions": ["clipboard-read", "clipboard-write"],\n    }\n    if use_saved_state and STORAGE_STATE.exists():\n        kwargs["storage_state"] = str(STORAGE_STATE)\n    ctx = browser.new_context(**kwargs)\n    ctx.set_default_navigation_timeout(NAV_TIMEOUT_MS)\n    ctx.set_default_timeout(ACTION_TIMEOUT_MS)\n    try:\n        ctx.grant_permissions(\n            ["clipboard-read", "clipboard-write"],\n            origin="https://docs.zoom.us",\n        )\n    except Exception:\n        pass\n    return ctx\n\n\ndef save_storage_state(context) -> None:\n    """Atomically persist the browser storage state."""\n    STORAGE_STATE.parent.mkdir(parents=True, exist_ok=True)\n    tmp = STORAGE_STATE.with_suffix(STORAGE_STATE.suffix + ".tmp")\n    bak = STORAGE_STATE.with_suffix(STORAGE_STATE.suffix + ".bak")\n    context.storage_state(path=str(tmp))\n    if STORAGE_STATE.exists():\n        try:\n            if bak.exists():\n                bak.unlink()\n            STORAGE_STATE.replace(bak)\n        except OSError:\n            pass\n    tmp.replace(STORAGE_STATE)\n\n\ndef validate_notes_url(url: str = None) -> str:\n    """Validate NOTES_URL is https and on an allowed Zoom host. Returns the URL."""\n    candidate = (url if url is not None else NOTES_URL).strip()\n    parsed = urlparse(candidate)\n    if parsed.scheme.lower() != "https":\n        raise ValueError(f"ZOOM_NOTES_URL must be https, got scheme={parsed.scheme!r}")\n    host = (parsed.hostname or "").lower()\n    if host not in ALLOWED_HOSTS:\n        raise ValueError(\n            f"ZOOM_NOTES_URL host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"\n        )\n    return candidate\n\n\ndef browser_process_names() -> List[str]:\n    """Process image names used by the configured channel (for scoped cleanup)."""\n    channel = (BROWSER_CHANNEL or "").lower()\n    if os.name == "nt":\n        if channel.startswith("msedge"):\n            return ["msedge.exe"]\n        if channel.startswith("chrome"):\n            return ["chrome.exe"]\n        return ["chrome.exe", "chromium.exe"]\n    # macOS / Linux process names (for pgrep/pkill token cleanup)\n    if channel.startswith("msedge") or channel.startswith("edge"):\n        return ["Microsoft Edge", "msedge"]\n    if channel.startswith("chrome"):\n        return ["Google Chrome", "chrome"]\n    return ["Chromium", "chrome", "chromium"]\n\n\n# --- Behaviour ------------------------------------------------------------\n# Run headless during scheduled syncs. Re-auth temporarily forces a headed\n# window regardless of this value.\nHEADLESS = _env_bool("ZOOM_HEADLESS", True)\n\n# Backfill mode (ZOOM_BACKFILL=1 or `sync.py --backfill`): walk the whole notes\n# list, clicking the list\'s load-more control, and raise the per-run budgets.\n# Explicit ZOOM_* values below still win over these backfill defaults.\nBACKFILL = _env_bool("ZOOM_BACKFILL", False)\n\n# Max note open/download attempts per run (work budget, not visibility ceiling).\nMAX_ITEMS = _env_int("ZOOM_MAX_ITEMS", 100 if BACKFILL else 25, minimum=1, maximum=500)\n\n# Also sync notes other people shared with you (My Notes -> Shared with me).\nINCLUDE_SHARED = _env_bool("ZOOM_INCLUDE_SHARED", False)\n\n# Stop scanning after this many consecutive already-known notes once the list\n# end has been reached (or scroll produces no new rows).\nSTOP_AFTER_KNOWN = _env_int(\n    "ZOOM_STOP_AFTER_KNOWN", 100 if BACKFILL else 3, minimum=1, maximum=100\n)\n\n# Max scroll / load-more steps while collecting/scanning the notes list.\nMAX_SCROLL_STEPS = _env_int(\n    "ZOOM_MAX_SCROLL_STEPS", 200 if BACKFILL else 30, minimum=0, maximum=500\n)\n\n# Hard ceiling on list rows read per scan (safety valve, not a page size).\nMAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)\n\n# Optional CSS/Playwright selector for the notes list\'s "load more" control,\n# tried before the built-in candidates (e.g. \'button[aria-label="Load more"]\').\nLOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()\n\n# Timeouts (milliseconds).\nNAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)\nACTION_TIMEOUT_MS = _env_int("ZOOM_ACTION_TIMEOUT_MS", 20000, minimum=1000)\nDOWNLOAD_TIMEOUT_MS = _env_int("ZOOM_DOWNLOAD_TIMEOUT_MS", 60000, minimum=1000)\n\n# How long (seconds) to wait for the human to finish logging in during the\n# interactive re-auth flow.\nLOGIN_WAIT_SECONDS = _env_int("ZOOM_LOGIN_WAIT_SECONDS", 300, minimum=30, maximum=3600)\n\n# Treat a lock file older than this many minutes (by heartbeat) as stale.\nLOCK_STALE_MINUTES = _env_int("ZOOM_LOCK_STALE_MINUTES", 25, minimum=1, maximum=240)\n\n# Log retention and privacy.\nLOG_RETENTION_DAYS = _env_int("ZOOM_LOG_RETENTION_DAYS", 30, minimum=1, maximum=3650)\nLOG_TITLES = _env_bool("ZOOM_LOG_TITLES", False)\nAPPLY_ACLS = _env_bool("ZOOM_APPLY_ACLS", True)\n# New downloads only: omit title from filename (date prefix + id only; existing untouched).\nPRIVACY_FILENAMES = _env_bool("ZOOM_PRIVACY_FILENAMES", False)\n# Require opened-note title to match before downloading (hard fail on clear mismatch).\nSTRICT_OPEN_VERIFY = _env_bool("ZOOM_STRICT_OPEN_VERIFY", True)\n# Run Playwright work in a child process so hung Edge can be killed as a tree.\nWORKER_ISOLATION = _env_bool("ZOOM_WORKER_ISOLATION", True)\n# Max seconds the parent waits for the browser worker (includes login wait headroom).\nWORKER_TIMEOUT_SECONDS = _env_int(\n    "ZOOM_WORKER_TIMEOUT_SECONDS", 3600 if BACKFILL else 1200, minimum=60, maximum=7200\n)\n\n# Absent-transcript backoff schedule in hours (comma-separated).\n_DEFAULT_BACKOFF_HOURS = "6,24,72,168"\n\n\ndef absent_backoff_hours() -> List[int]:\n    raw = os.environ.get("ZOOM_ABSENT_BACKOFF_HOURS", _DEFAULT_BACKOFF_HOURS)\n    hours: List[int] = []\n    for part in raw.split(","):\n        part = part.strip()\n        if not part:\n            continue\n        value = int(part)\n        if value < 1:\n            raise ValueError("ZOOM_ABSENT_BACKOFF_HOURS values must be >= 1")\n        hours.append(value)\n    if not hours:\n        hours = [6, 24, 72, 168]\n    return hours\n\n\ndef ensure_dirs() -> None:\n    """Create the runtime directories if they don\'t exist yet."""\n    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)\n    LOGS_DIR.mkdir(parents=True, exist_ok=True)\n    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)\n\n\ndef classify_auth_url(url: str) -> str:\n    """Classify a browser URL as ``signin``, ``app``, or ``other``.\n\n    ``app`` is an authenticated Zoom Docs route (for example ``/recent`` or\n    ``/notes``). It does not mean the My Notes list is on screen. ``signin``\n    means Zoom bounced the browser to a login, OAuth, or SAML page.\n    """\n    raw = url or ""\n    lower = raw.lower()\n    if any(marker in lower for marker in SIGNIN_URL_MARKERS):\n        return "signin"\n    try:\n        parsed = urlparse(raw)\n    except Exception:\n        return "other"\n    host = (parsed.hostname or "").lower()\n    if host not in ALLOWED_HOSTS:\n        return "other"\n    path = (parsed.path or "/").lower().rstrip("/") or "/"\n    for prefix in _APP_PATH_PREFIXES:\n        if path == prefix or path.startswith(prefix + "/"):\n            return "app"\n    return "other"\n\n\ndef redact_url(url: str) -> str:\n    """Strip query string and fragment from a URL for safe logging."""\n    if not url:\n        return ""\n    try:\n        parsed = urlparse(url)\n        host = parsed.netloc or ""\n        path = parsed.path or ""\n        return f"{parsed.scheme}://{host}{path}" if parsed.scheme else f"{host}{path}"\n    except Exception:\n        return re.sub(r"[?#].*$", "", url)\n\n\ndef note_label(note_id: str, title: str = "") -> str:\n    """Human-readable log label; titles are opt-in via ZOOM_LOG_TITLES."""\n    if LOG_TITLES and title:\n        return f"{note_id} ({title})"\n    return note_id\n\n\ndef validate_config() -> None:\n    """Validate configuration early; raise ValueError on bad values."""\n    validate_notes_url(NOTES_URL)\n    # Touch validated ints already parsed at import; re-check backoff.\n    absent_backoff_hours()\n    if not ALLOWED_HOSTS:\n        raise ValueError("ZOOM_ALLOWED_HOSTS must list at least one host")\n\n\ndef prune_old_logs(directory: Path = None, retention_days: int = None) -> int:\n    """Delete dated log files older than retention. Returns number removed."""\n    import time\n\n    directory = directory or LOGS_DIR\n    retention_days = LOG_RETENTION_DAYS if retention_days is None else retention_days\n    if not directory.exists():\n        return 0\n    cutoff = time.time() - (retention_days * 86400)\n    removed = 0\n    patterns = ("sync-*.log", "run-*.log")\n    for pattern in patterns:\n        for path in directory.glob(pattern):\n            try:\n                if path.is_file() and path.stat().st_mtime < cutoff:\n                    path.unlink(missing_ok=True)\n                    removed += 1\n            except OSError:\n                continue\n    # Cap diagnostics to newest 20 files.\n    try:\n        diags = sorted(\n            DIAGNOSTICS_DIR.glob("*"),\n            key=lambda p: p.stat().st_mtime if p.exists() else 0,\n            reverse=True,\n        )\n        for stale in diags[20:]:\n            try:\n                stale.unlink(missing_ok=True)\n            except OSError:\n                pass\n    except OSError:\n        pass\n    return removed\n',
   "api_sync.py": `"""API-based sync for the 2026 Zoom My Notes site (mynotes.zoom.us).
 
 Zoom moved My Notes off docs.zoom.us and redesigned it, which broke the old
@@ -1020,6 +1020,7 @@ it loads mynotes.zoom.us, copies the auth headers the web app itself sends, and
 then calls the same JSON endpoints the app uses, from inside the page:
 
   GET /api/file/meeting_notes/my_notes   notes list (+ meeting, participants, tags)
+  GET /api/file/meeting_notes/shared     notes shared with you (ZOOM_INCLUDE_SHARED=1)
   GET /api/page/{id}/content              note body (base64 JSON blocks)
   GET /api/bridge/meeting/transcripts/v2  speaker-attributed transcript
 
@@ -1052,6 +1053,8 @@ log = logging.getLogger("zoom_sync")
 
 MYNOTES = "https://mynotes.zoom.us"
 LIST_PATH = "/api/file/meeting_notes/my_notes"
+SHARED_PATH = "/api/file/meeting_notes/shared"
+SHARED_PAGE_SIZE = 20  # what the site itself asks for
 PAGE_SIZE = 50
 REQUEST_GAP_S = 0.6  # be polite: the site rate-limits (HTTP 429)
 ID_PREFIX = "z_"
@@ -1141,6 +1144,25 @@ class ZoomApi:
             for entry in data.get("notesList") or []:
                 yield entry
             token = data.get("nextPageToken")
+            if not token:
+                return
+
+    def iter_shared(self, max_pages: int) -> Iterator[Dict[str, Any]]:
+        """Shared-with-me entries, reshaped like my_notes entries (+ shared_by)."""
+        token = None
+        for _ in range(max_pages):
+            # shortcut: "pagingToken" mirrors the response's nextPagingToken but is unverified
+            # (one shared note on the test account); confirm once someone has >20 shared notes.
+            data = self.get_json(SHARED_PATH, {"limit": SHARED_PAGE_SIZE, "asc": "false", "pagingToken": token})
+            for entry in data.get("notesList") or []:
+                file = entry.get("file") or {}
+                inviter = ((entry.get("inviterInfo") or {}).get("user") or {}).get("displayName")
+                yield {
+                    "notes": file,
+                    "meeting": entry.get("meeting") or {},
+                    "shared_by": inviter or (file.get("owner") or {}).get("ownerName") or "",
+                }
+            token = data.get("nextPagingToken")
             if not token:
                 return
 
@@ -1319,6 +1341,7 @@ def note_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
         "participant_count": entry.get("participantSize"),
         "tags": [t.get("name") for t in (mn.get("tags") or []) if t.get("name")],
         "has_recording": bool(mn.get("hasRecording")),
+        "shared_by": entry.get("shared_by") or "",
     }
 
 
@@ -1339,6 +1362,8 @@ def render_note(meta: Dict[str, Any], body_md: str, transcript_md: str) -> str:
     if meta["invited"]:
         fm.append("invited_not_joined:")
         fm += [f"  - {_q(n)}" for n in meta["invited"]]
+    if meta.get("shared_by"):
+        fm.append(f"shared_by: {_q(meta['shared_by'])}")
     if meta["participant_count"] is not None:
         fm.append(f"participant_count: {int(meta['participant_count'])}")
     fm.append("tags:")
@@ -1405,17 +1430,28 @@ def process(page, index, lock, stats) -> int:
     budget = config.MAX_ITEMS
     degraded = False
     due: List[Tuple[str, Dict[str, Any]]] = []
-    seen = 0
-    for entry in api.iter_notes(max_pages):
-        seen += 1
-        meta = note_meta(entry)
-        if not meta["id"]:
-            continue
-        note_id = ID_PREFIX + meta["id"]
-        if _is_due(index, note_id, meta):
-            due.append((note_id, meta))
-    stats.scanned = seen
-    log.info("Found %d note(s) via API (%d due).", seen, len(due))
+    ids = set()
+
+    def scan(entries) -> None:
+        for entry in entries:
+            meta = note_meta(entry)
+            if not meta["id"] or meta["id"] in ids:
+                continue  # a note you own and were also shared is synced once
+            ids.add(meta["id"])
+            note_id = ID_PREFIX + meta["id"]
+            if _is_due(index, note_id, meta):
+                due.append((note_id, meta))
+
+    scan(api.iter_notes(max_pages))
+    own = len(ids)
+    if config.INCLUDE_SHARED:
+        try:
+            scan(api.iter_shared(max_pages))
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not list notes shared with you: %s", exc)
+            degraded = True
+    stats.scanned = len(ids)
+    log.info("Found %d note(s) via API (%d shared with you; %d due).", len(ids), len(ids) - own, len(due))
 
     for note_id, meta in due:
         if budget <= 0:
@@ -1431,7 +1467,14 @@ def process(page, index, lock, stats) -> int:
         stats.opened += 1
         try:
             body = blocks_to_markdown(api.content(meta["id"]), meta["id"])
-            transcript = transcript_to_markdown(api.transcript(meta["id"]))
+            try:
+                transcript = transcript_to_markdown(api.transcript(meta["id"]))
+            except ApiError as exc:
+                if not meta["shared_by"]:
+                    raise
+                # The sharer may not allow the transcript; keep the note body.
+                log.info("No transcript for shared %s: %s", label, exc)
+                transcript = ""
         except Exception as exc:  # noqa: BLE001
             log.error("API error for %s: %s", label, exc)
             stats.failed += 1
@@ -3436,6 +3479,7 @@ function buildEnv(settings, vaultPath, extra) {
     ZOOM_TRANSCRIPTS_DIR: transcripts,
     ZOOM_HEADLESS: settings.headless ? "1" : "0",
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
+    ZOOM_INCLUDE_SHARED: settings.includeShared ? "1" : "0",
     PYTHONUNBUFFERED: "1"
   };
   if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
@@ -3650,6 +3694,7 @@ function emptySettings() {
     autoSyncMinutes: 0,
     headless: true,
     logTitles: false,
+    includeShared: false,
     taskName: "ZoomNotesSync",
     lastSyncAt: "",
     lastExitCode: null,
@@ -3904,6 +3949,7 @@ function writeLocalEnvFiles(settings, vaultPath) {
 export ZOOM_TRANSCRIPTS_DIR=${shellQuotePosix(out)}
 export ZOOM_HEADLESS=\${ZOOM_HEADLESS:-1}
 export ZOOM_LOG_TITLES=\${ZOOM_LOG_TITLES:-0}
+export ZOOM_INCLUDE_SHARED=${settings.includeShared ? "1" : "0"}
 export ZOOM_BROWSER_CHANNEL=\${ZOOM_BROWSER_CHANNEL:-${channel}}
 export PYTHONUNBUFFERED=1
 `;
@@ -3911,6 +3957,7 @@ export PYTHONUNBUFFERED=1
 $env:ZOOM_TRANSCRIPTS_DIR = ${shellQuotePowerShell(out)}
 if (-not $env:ZOOM_HEADLESS) { $env:ZOOM_HEADLESS = '1' }
 if (-not $env:ZOOM_LOG_TITLES) { $env:ZOOM_LOG_TITLES = '0' }
+$env:ZOOM_INCLUDE_SHARED = '${settings.includeShared ? "1" : "0"}'
 if (-not $env:ZOOM_BROWSER_CHANNEL) { $env:ZOOM_BROWSER_CHANNEL = '${channel}' }
 $env:PYTHONUNBUFFERED = '1'
 `;
@@ -4515,6 +4562,7 @@ var DEFAULT_SETTINGS = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  includeShared: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,
@@ -4605,6 +4653,22 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     await this.saveData(this.settings);
     this.rescheduleAutoSync();
     this.refreshStatusBar();
+  }
+  /**
+   * Rewrite the background job's env scripts after a setting it reads changes,
+   * so the scheduled sync matches "Sync now". Only when deploy already wrote them.
+   */
+  refreshScheduledEnv() {
+    try {
+      const root = resolveSyncRoot(this.settings);
+      if (!root || !looksLikeSyncRoot(root)) return;
+      const envSh = path8.join(root, "local-env.sh");
+      const envPs1 = path8.join(root, "local-env.ps1");
+      if (!isFile(envSh) && !isFile(envPs1)) return;
+      writeLocalEnvFiles(this.settings, this.vaultPath());
+    } catch (e) {
+      console.warn("Zoom MyNotes Sync: could not update background job settings", e);
+    }
   }
   vaultPath() {
     const adapter = this.app.vault.adapter;
@@ -4755,6 +4819,7 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     }
   }
 };
+var SHARED_DESC = "Also sync My Notes other people shared with you (My Notes > Shared with me). If the sharer doesn't allow the transcript, only the note is saved.";
 var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -4813,6 +4878,15 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
             control: {
               type: "toggle",
               key: "logTitles"
+            }
+          },
+          {
+            name: "Include notes shared with me",
+            desc: SHARED_DESC,
+            aliases: ["shared with me"],
+            control: {
+              type: "toggle",
+              key: "includeShared"
             }
           },
           {
@@ -4911,6 +4985,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
       case "logTitles":
         this.plugin.settings[k] = Boolean(value);
         break;
+      case "includeShared":
+        this.plugin.settings.includeShared = Boolean(value);
+        await this.plugin.saveSettings();
+        this.plugin.refreshScheduledEnv();
+        return;
       case "autoSyncMinutes": {
         const n = typeof value === "number" ? value : parseInt(String(value), 10);
         this.plugin.settings.autoSyncMinutes = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -4963,6 +5042,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Log meeting titles").setDesc("Include titles in sync logs (off by default for privacy).").addToggle(
       (t) => t.setValue(this.plugin.settings.logTitles).onChange(async (v) => {
         await this.setControlValue("logTitles", v);
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Include notes shared with me").setDesc(SHARED_DESC).addToggle(
+      (t) => t.setValue(this.plugin.settings.includeShared).onChange(async (v) => {
+        await this.setControlValue("includeShared", v);
       })
     );
     new import_obsidian.Setting(containerEl).setName("Auto-sync while Obsidian is open").setDesc(

@@ -42,6 +42,7 @@ const settings = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  includeShared: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,
@@ -61,6 +62,11 @@ assert.equal(env.ZOOM_HEADLESS, "1");
 assert.equal(env.ZOOM_SYNC_RUN_TOKEN, undefined);
 assert.equal(env.UNRELATED_SECRET, undefined);
 assert.equal(env.ZOOM_TRANSCRIPTS_DIR, path.join(path.resolve("vault"), "mynotes"));
+assert.equal(env.ZOOM_INCLUDE_SHARED, "0", "shared sync is off by default");
+assert.equal(
+  buildEnv({ ...settings, includeShared: true }, path.resolve("vault")).ZOOM_INCLUDE_SHARED,
+  "1"
+);
 
 const expectChannel = { win32: "msedge", darwin: "chrome" }[process.platform];
 assert.equal(env.ZOOM_BROWSER_CHANNEL, expectChannel);

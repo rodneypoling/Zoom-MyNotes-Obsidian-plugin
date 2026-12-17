@@ -29,6 +29,7 @@ Python backend (bundled in main.js, written to <vault>/.obsidian/zoom-mynotes-ba
 | Endpoint | Returns |
 |---|---|
 | `GET /api/file/meeting_notes/my_notes?pageSize=50&meetingInfoRequired=true&timeType=modified&asc=false&pageToken=…` | Notes list (paged by `nextPageToken`). Each entry has the note ID, title and last-updated time; the meeting topic, number, host and start/end times; participants with join status; and the note's Zoom tags. |
+| `GET /api/file/meeting_notes/shared?limit=20&asc=false&pagingToken=…` | Notes shared with you (only with `ZOOM_INCLUDE_SHARED=1`; paged by `nextPagingToken`). Each entry has the note under `file` instead of `notes`, the meeting, and `inviterInfo` (who shared it); no participants. |
 | `GET /api/page/{id}/content?returnEncodedData=true&fileId={id}` | Note body: base64-encoded JSON blocks (headings, bullets, paragraphs, dividers) |
 | `GET /api/bridge/meeting/transcripts/v2?meetingId=&fileId={id}` | Transcript lines (text, start, end, speaker ID) and the speaker list |
 

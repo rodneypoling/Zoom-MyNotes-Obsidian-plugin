@@ -6,6 +6,7 @@ it loads mynotes.zoom.us, copies the auth headers the web app itself sends, and
 then calls the same JSON endpoints the app uses, from inside the page:
 
   GET /api/file/meeting_notes/my_notes   notes list (+ meeting, participants, tags)
+  GET /api/file/meeting_notes/shared     notes shared with you (ZOOM_INCLUDE_SHARED=1)
   GET /api/page/{id}/content              note body (base64 JSON blocks)
   GET /api/bridge/meeting/transcripts/v2  speaker-attributed transcript
 
@@ -38,6 +39,8 @@ log = logging.getLogger("zoom_sync")
 
 MYNOTES = "https://mynotes.zoom.us"
 LIST_PATH = "/api/file/meeting_notes/my_notes"
+SHARED_PATH = "/api/file/meeting_notes/shared"
+SHARED_PAGE_SIZE = 20  # what the site itself asks for
 PAGE_SIZE = 50
 REQUEST_GAP_S = 0.6  # be polite: the site rate-limits (HTTP 429)
 ID_PREFIX = "z_"
@@ -127,6 +130,25 @@ class ZoomApi:
             for entry in data.get("notesList") or []:
                 yield entry
             token = data.get("nextPageToken")
+            if not token:
+                return
+
+    def iter_shared(self, max_pages: int) -> Iterator[Dict[str, Any]]:
+        """Shared-with-me entries, reshaped like my_notes entries (+ shared_by)."""
+        token = None
+        for _ in range(max_pages):
+            # shortcut: "pagingToken" mirrors the response's nextPagingToken but is unverified
+            # (one shared note on the test account); confirm once someone has >20 shared notes.
+            data = self.get_json(SHARED_PATH, {"limit": SHARED_PAGE_SIZE, "asc": "false", "pagingToken": token})
+            for entry in data.get("notesList") or []:
+                file = entry.get("file") or {}
+                inviter = ((entry.get("inviterInfo") or {}).get("user") or {}).get("displayName")
+                yield {
+                    "notes": file,
+                    "meeting": entry.get("meeting") or {},
+                    "shared_by": inviter or (file.get("owner") or {}).get("ownerName") or "",
+                }
+            token = data.get("nextPagingToken")
             if not token:
                 return
 
@@ -305,6 +327,7 @@ def note_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
         "participant_count": entry.get("participantSize"),
         "tags": [t.get("name") for t in (mn.get("tags") or []) if t.get("name")],
         "has_recording": bool(mn.get("hasRecording")),
+        "shared_by": entry.get("shared_by") or "",
     }
 
 
@@ -325,6 +348,8 @@ def render_note(meta: Dict[str, Any], body_md: str, transcript_md: str) -> str:
     if meta["invited"]:
         fm.append("invited_not_joined:")
         fm += [f"  - {_q(n)}" for n in meta["invited"]]
+    if meta.get("shared_by"):
+        fm.append(f"shared_by: {_q(meta['shared_by'])}")
     if meta["participant_count"] is not None:
         fm.append(f"participant_count: {int(meta['participant_count'])}")
     fm.append("tags:")
@@ -391,17 +416,28 @@ def process(page, index, lock, stats) -> int:
     budget = config.MAX_ITEMS
     degraded = False
     due: List[Tuple[str, Dict[str, Any]]] = []
-    seen = 0
-    for entry in api.iter_notes(max_pages):
-        seen += 1
-        meta = note_meta(entry)
-        if not meta["id"]:
-            continue
-        note_id = ID_PREFIX + meta["id"]
-        if _is_due(index, note_id, meta):
-            due.append((note_id, meta))
-    stats.scanned = seen
-    log.info("Found %d note(s) via API (%d due).", seen, len(due))
+    ids = set()
+
+    def scan(entries) -> None:
+        for entry in entries:
+            meta = note_meta(entry)
+            if not meta["id"] or meta["id"] in ids:
+                continue  # a note you own and were also shared is synced once
+            ids.add(meta["id"])
+            note_id = ID_PREFIX + meta["id"]
+            if _is_due(index, note_id, meta):
+                due.append((note_id, meta))
+
+    scan(api.iter_notes(max_pages))
+    own = len(ids)
+    if config.INCLUDE_SHARED:
+        try:
+            scan(api.iter_shared(max_pages))
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not list notes shared with you: %s", exc)
+            degraded = True
+    stats.scanned = len(ids)
+    log.info("Found %d note(s) via API (%d shared with you; %d due).", len(ids), len(ids) - own, len(due))
 
     for note_id, meta in due:
         if budget <= 0:
@@ -417,7 +453,14 @@ def process(page, index, lock, stats) -> int:
         stats.opened += 1
         try:
             body = blocks_to_markdown(api.content(meta["id"]), meta["id"])
-            transcript = transcript_to_markdown(api.transcript(meta["id"]))
+            try:
+                transcript = transcript_to_markdown(api.transcript(meta["id"]))
+            except ApiError as exc:
+                if not meta["shared_by"]:
+                    raise
+                # The sharer may not allow the transcript; keep the note body.
+                log.info("No transcript for shared %s: %s", label, exc)
+                transcript = ""
         except Exception as exc:  # noqa: BLE001
             log.error("API error for %s: %s", label, exc)
             stats.failed += 1

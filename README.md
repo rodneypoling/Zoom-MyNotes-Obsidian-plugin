@@ -22,7 +22,7 @@
 - **Settings** — path to the Python sync repo, transcripts folder, headless browser mode, auto-sync interval
 - Sets `ZOOM_TRANSCRIPTS_DIR` to `<vault>/<output folder>` on every run so notes land in your vault
 - Reads notes from the My Notes site (`mynotes.zoom.us`) through its data API, using the signed-in browser session (since 1.8.0)
-- Each note is saved as Markdown with **YAML frontmatter** (`date`, `start`, `end`, `host`, `participants`, `invited_not_joined`, `participant_count`, `meeting_number`, `has_transcript`, `has_recording`, `zoom_note_id`, `zoom_url`), **Zoom tags as Obsidian tags** (`zoom/<tag>` plus `zoom-notes`), the note body, and a **speaker-attributed transcript** (`**Name** [hh:mm:ss]`)
+- Each note is saved as Markdown with **YAML frontmatter** (`date`, `start`, `end`, `host`, `participants`, `invited_not_joined`, `participant_count`, `meeting_number`, `shared_by` (shared notes only), `has_transcript`, `has_recording`, `zoom_note_id`, `zoom_url`), **Zoom tags as Obsidian tags** (`zoom/<tag>` plus `zoom-notes`), the note body, and a **speaker-attributed transcript** (`**Name** [hh:mm:ss]`)
 - Sets `ZOOM_BROWSER_CHANNEL` to `msedge` on Windows and `chrome` on macOS; Linux uses Playwright's bundled Chromium (overridable)
 
 The Python sync backend is **bundled inside the plugin**. Deploy wizard installs it automatically under your vault config folder — no separate clone or path setup.
@@ -43,7 +43,7 @@ Obsidian plugin ──► sync.py ──► headless browser, signed in to mynot
 
 - **The browser is still used to sign in.** Zoom sign-in usually goes through your organization's SSO (Okta, SAML), which needs a real browser and you. After that, a headless page keeps the session alive, and the sync borrows the credentials the My Notes app itself uses.
 - **The data comes from the API, not from the screen.** Earlier versions clicked through the notes list, opened each note's ⋮ menu and copied text via the clipboard. When Zoom moved and redesigned My Notes, that found nothing, couldn't tell dates, and mixed up meetings with the same title. The data API returns structured notes with permanent IDs, exact start and end times, participants, tags and per-speaker transcript lines, independent of page layout. It's also much faster (about 2 s per note).
-- **Read-only.** The sync only reads endpoints the My Notes site uses to display your own notes; it never edits, deletes or shares anything. Requests are spaced out and retried politely.
+- **Read-only.** The sync only reads endpoints the My Notes site uses to display your own notes and the notes shared with you; it never edits, deletes or shares anything. Requests are spaced out and retried politely.
 - **Fallback.** These are Zoom's internal, undocumented endpoints and could change. If they do, `ZOOM_LEGACY_UI=1` switches back to the old page scraper until a fix ships.
 
 Details, including the endpoints, the update and recheck rules, and the design trade-offs, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
@@ -179,6 +179,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Python path | (auto) | `.venv/Scripts/python.exe` (Windows) or `.venv/bin/python3` (macOS/Linux) |
 | Transcripts folder | `mynotes` | Vault-relative |
 | Headless sync | on | Login always opens a window |
+| Include notes shared with me | off | Also sync My Notes → **Shared with me** (see [Notes shared with me](#notes-shared-with-me)) |
 | Auto-sync (minutes) | `0` (off) | While Obsidian is open; OS job covers background |
 | Background job name | `ZoomNotesSync` | Task Scheduler / LaunchAgent / cron marker |
 
@@ -195,7 +196,21 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | `ZOOM_LOAD_MORE_SELECTOR` | (built-in) | Selector for the list's load-more control, if auto-detection misses it |
 | `ZOOM_BACKFILL` | `0` | Same as `sync.py --backfill` |
 | `ZOOM_NOTES_URL` | `https://mynotes.zoom.us/home` | My Notes start page |
+| `ZOOM_INCLUDE_SHARED` | `0` | `1` = also sync notes shared with you (the plugin setting sets this) |
 | `ZOOM_LEGACY_UI` | `0` | `1` = use the pre-1.8 page scraper instead of the API (the scroll/load-more variables above apply only to it) |
+
+## Notes shared with me
+
+Turn on **Include notes shared with me** to also sync the My Notes other people
+shared with you (My Notes → **Shared with me**), such as notes from a call someone
+else hosted. After your own notes, each sync reads the shared list through the same
+API and saves each note the same way, with a `shared_by` field naming who shared it.
+
+- A note you own that also appears in the shared list is saved once.
+- If the sharer doesn't allow the transcript, only the note is saved (`has_transcript: false`).
+- AI Companion meeting summaries shared from `docs.zoom.us` are not in this list and are not synced.
+- Not available with `ZOOM_LEGACY_UI=1`.
+- Changing the setting also updates the background job, if it has been deployed.
 
 ## Privacy
 
