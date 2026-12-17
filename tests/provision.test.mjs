@@ -16,7 +16,7 @@ await esbuild.build({
   outfile: out,
   logLevel: "silent",
 });
-const { bundledFileContent, MACOS12_PLAYWRIGHT } = createRequire(import.meta.url)(out);
+const { bundledFileContent, MACOS12_PLAYWRIGHT, systemPythonCandidates } = createRequire(import.meta.url)(out);
 
 const req = "playwright==1.65.2\n";
 // macOS 12 Monterey = Darwin 21: pinned.
@@ -33,3 +33,14 @@ assert.equal(
 );
 assert.equal(bundledFileContent("sync.py", "playwright==1.65.2\n", "darwin", "21.6.0"), "playwright==1.65.2\n");
 console.log("provision: macOS 12 Playwright pin ok");
+
+// Obsidian launched from the Dock has PATH=/usr/bin:/bin:/usr/sbin:/sbin, so newer
+// Pythons must be tried by full path, and macOS's own /usr/bin/python3 last.
+const mac = systemPythonCandidates("darwin", "/Users/aaron");
+assert.ok(mac.includes("/Users/aaron/.pyenv/shims/python3"), "pyenv shim");
+assert.ok(mac.includes("/Library/Frameworks/Python.framework/Versions/Current/bin/python3"), "python.org");
+assert.ok(mac.includes("/opt/homebrew/bin/python3"), "Homebrew");
+assert.ok(["python3.13", "python3.12", "python3.11", "python3.10"].every((c) => mac.includes(c)));
+assert.equal(mac[mac.length - 1], "/usr/bin/python3");
+assert.deepEqual(systemPythonCandidates("win32", "C:\\Users\\a"), ["py", "python", "python3"]);
+console.log("provision: Python search list ok");

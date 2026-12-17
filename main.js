@@ -3686,15 +3686,24 @@ async function tryPythonCmd(cmd, onLog) {
   }
   return null;
 }
-async function findSystemPython(onLog) {
-  const candidates = hostPlatform() === "win32" ? ["py", "python", "python3"] : [
+function systemPythonCandidates(platform = hostPlatform(), home = os.homedir()) {
+  if (platform === "win32") return ["py", "python", "python3"];
+  return [
     "python3",
     "python",
+    "python3.13",
+    "python3.12",
+    "python3.11",
+    "python3.10",
     "/opt/homebrew/bin/python3",
     "/usr/local/bin/python3",
+    path5.join(home, ".pyenv", "shims", "python3"),
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
     "/usr/bin/python3"
   ];
-  for (const cmd of candidates) {
+}
+async function findSystemPython(onLog) {
+  for (const cmd of systemPythonCandidates()) {
     const found = await tryPythonCmd(cmd, onLog);
     if (found) return found;
   }
@@ -3855,7 +3864,7 @@ async function ensurePython(backendRoot, settings, vaultPath, onLog, opts = {}) 
       }
     }
   }
-  if (settings.pythonPath && pathExists(settings.pythonPath) && !(opts.skipVenv && isInsideDir(settings.pythonPath, path5.join(backendRoot, ".venv")))) {
+  if (settings.pythonPath && pathExists(settings.pythonPath) && !(opts.skipVenv && isInsideDir(settings.pythonPath, path5.join(backendRoot, ".venv"))) && await tryPythonCmd(settings.pythonPath, onLog)) {
     return { python: settings.pythonPath, source: "system" };
   }
   const system = await findSystemPython(onLog);

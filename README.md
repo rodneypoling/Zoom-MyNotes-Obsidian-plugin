@@ -208,7 +208,7 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | --- | --- |
 | Plugin missing after copy | Folder must be named `zoom-mynotes-sync`; enable under Community plugins; reload Obsidian |
 | “Set … Sync repo path” | Point settings at the folder that contains `sync.py` |
-| “Python not found” | Install Python 3.11+ (`python3` on macOS/Linux), then re-run Deploy wizard |
+| “Python not found” | Deploy uses an installed Python 3.10–3.13 (including pyenv, Homebrew and python.org installs), otherwise downloads its own Python 3.12. If that fails, install Python 3.12 from python.org or Homebrew, then re-run Deploy wizard |
 | Login / sync browser fails | Re-run deploy (installs Chromium on macOS/Linux; Edge on Windows). Override with env `ZOOM_BROWSER_CHANNEL` if needed |
 | macOS LaunchAgent failed | Check `~/Library/LaunchAgents/com.zoom-mynotes-sync.*.plist` and `logs/launchd-*.log` in the sync repo |
 | Linux cron failed | Ensure `crontab` is available; inspect `crontab -l` and `logs/cron-sync.log` |

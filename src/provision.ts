@@ -124,21 +124,37 @@ async function tryPythonCmd(
   return null;
 }
 
-/** Find any usable system / package-manager Python. */
+/**
+ * Pythons to try, in order. Obsidian started from the Dock or Finder gets
+ * PATH=/usr/bin:/bin:/usr/sbin:/sbin, not the user's shell PATH, so bare
+ * "python3" is macOS's 3.9 even when pyenv or python.org Python is installed:
+ * those are tried by full path too.
+ */
+export function systemPythonCandidates(
+  platform: string = hostPlatform(),
+  home: string = os.homedir()
+): string[] {
+  if (platform === "win32") return ["py", "python", "python3"];
+  return [
+    "python3",
+    "python",
+    "python3.13",
+    "python3.12",
+    "python3.11",
+    "python3.10",
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    path.join(home, ".pyenv", "shims", "python3"),
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    "/usr/bin/python3",
+  ];
+}
+
+/** Find a system / package-manager Python that can run Playwright (3.10–3.13). */
 export async function findSystemPython(
   onLog?: (s: string) => void
 ): Promise<string | null> {
-  const candidates: string[] =
-    hostPlatform() === "win32"
-      ? ["py", "python", "python3"]
-      : [
-          "python3",
-          "python",
-          "/opt/homebrew/bin/python3",
-          "/usr/local/bin/python3",
-          "/usr/bin/python3",
-        ];
-  for (const cmd of candidates) {
+  for (const cmd of systemPythonCandidates()) {
     const found = await tryPythonCmd(cmd, onLog);
     if (found) return found;
   }
@@ -358,7 +374,8 @@ export async function ensurePython(
   if (
     settings.pythonPath &&
     pathExists(settings.pythonPath) &&
-    !(opts.skipVenv && isInsideDir(settings.pythonPath, path.join(backendRoot, ".venv")))
+    !(opts.skipVenv && isInsideDir(settings.pythonPath, path.join(backendRoot, ".venv"))) &&
+    (await tryPythonCmd(settings.pythonPath, onLog))
   ) {
     return { python: settings.pythonPath, source: "system" };
   }
